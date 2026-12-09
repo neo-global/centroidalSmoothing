@@ -16,6 +16,7 @@ Description
 #include "syncTools.H"
 #include "meshTools.H"
 #include <bits/stdc++.h> // For std::stack
+#include "smoothMeshThreads.H"  // LOCAL DEVIATION (centroidalSmoothing)
 #include "vectorList.H"
 #include "stringListOps.H"  // For stringListOps::findMatching()
 #include "ListOps.H"
@@ -79,10 +80,19 @@ int findInternalMeshPoints
         }
     }
 
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): a point on a
+    // processor patch may touch boundary faces only on the neighbouring
+    // processor. It is a boundary point there, so it must be one here
+    // too (upstream leaves it internal on this side: the copies of the
+    // point are then smoothed differently).
+    syncTools::syncPointList(mesh, isInternalPoint, andEqOp<bool>(), true);
+
+    // Count each shared point once
+    const bitSet isMasterPoint(syncTools::getMasterPoints(mesh));
     label nPoints = 0;
     forAll(isInternalPoint, pointI)
     {
-        if (isInternalPoint[pointI])
+        if (isInternalPoint[pointI] && isMasterPoint.test(pointI))
             ++nPoints;
     }
 
@@ -193,24 +203,31 @@ int generatePointNeighPoints
     labelListList& pointNeighPoints
 )
 {
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): performance only,
+    // results unchanged.
+    // Stored cellPoints addressing instead of the per-cell on-the-fly
+    // version, hash set for the "already added" test, and no
+    // one-by-one List::append. The neighbour order may differ; it is
+    // only used for membership tests.
+    const labelListList& cellPoints = mesh.cellPoints();
+    const labelListList& pointCells = mesh.pointCells();
+    labelHashSet added;
+    DynamicList<label> neigh;
     forAll (mesh.points(), pointI)
     {
-        forAll (mesh.pointCells(pointI), pointCellI)
+        added.clear();
+        neigh.clear();
+        for (const label cellI : pointCells[pointI])
         {
-            const label cellI = mesh.pointCells(pointI)[pointCellI];
-            forAll (mesh.cellPoints(cellI), pointCPI)
+            for (const label pointPointI : cellPoints[cellI])
             {
-                const label pointPointI = mesh.cellPoints(cellI)[pointCPI];
-                if (pointI == pointPointI)
-                    continue;
-
-                // Add if not already added
-                if (findIndex(pointNeighPoints[pointI], pointPointI) == -1)
+                if (pointI != pointPointI && added.insert(pointPointI))
                 {
-                    pointNeighPoints[pointI].append(pointPointI);
+                    neigh.push_back(pointPointI);
                 }
             }
         }
+        pointNeighPoints[pointI] = neigh;
     }
 
     return 0;
@@ -263,7 +280,7 @@ bool isCloserPoint
 
     // point1 and point2 are at same distance, prefer the point with
     // smaller x, y, or z coordinate
-    else if ((abs(deltaDistance) < VSMALL) and (isSmallerByVectorElements(point1, point2)))
+    else if ((fabs(deltaDistance) < VSMALL) and (isSmallerByVectorElements(point1, point2)))
     {
         return true;
     }
@@ -351,15 +368,12 @@ int findClosestPoints
         const label cLabel2 = findAppropriateClosestPointLabel(pointPoints, sLabels, pointI, isInternalPoint, 1);
         const label cLabel3 = findAppropriateClosestPointLabel(pointPoints, sLabels, pointI, isInternalPoint, 2);
 
-        if (cLabel1 == UNDEF_LABEL)
-        {
-            FatalError << "Failed to find cLabel1 for pointI " << pointI << " at " << cCoords << endl << abort(FatalError);
-        }
-
-        if (cLabel2 == UNDEF_LABEL)
-        {
-            FatalError << "Failed to find cLabel2 for pointI " << pointI << " at " << cCoords << endl << abort(FatalError);
-        }
+        // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): near a
+        // processor boundary the closest boundary neighbours of a boundary
+        // point may all be on the neighbouring processor, so cLabel1 and
+        // cLabel2 may be undefined locally (as cLabel3 already may be
+        // upstream). They are filled in by the sync below; the check that
+        // they exist is done after it.
 
         // cLabel3 may be undefined for processor interface cells at boundary
         //if (cLabel3 == UNDEF_LABEL)
@@ -368,8 +382,18 @@ int findClosestPoints
         //}
 
         // Save local values
-        closestPoints1[pointI] = mesh.points()[pointPoints[cLabel1]] - cCoords;
-        closestPoints2[pointI] = mesh.points()[pointPoints[cLabel2]] - cCoords;
+        closestPoints1[pointI] =
+        (
+            cLabel1 == UNDEF_LABEL
+          ? UNDEF_VECTOR
+          : vector(mesh.points()[pointPoints[cLabel1]] - cCoords)
+        );
+        closestPoints2[pointI] =
+        (
+            cLabel2 == UNDEF_LABEL
+          ? UNDEF_VECTOR
+          : vector(mesh.points()[pointPoints[cLabel2]] - cCoords)
+        );
         if (cLabel3 == UNDEF_LABEL)
         {
             closestPoints3[pointI] = UNDEF_VECTOR;
@@ -380,7 +404,11 @@ int findClosestPoints
         }
 
         // Check if closest two points share a cell
-        if (findIndex(pointNeighPoints[pointPoints[cLabel1]], pointPoints[cLabel2]) >= 0)
+        if
+        (
+            cLabel1 != UNDEF_LABEL && cLabel2 != UNDEF_LABEL
+         && findIndex(pointNeighPoints[pointPoints[cLabel1]], pointPoints[cLabel2]) >= 0
+        )
             hasCommonCell[pointI] = true;
         else
             hasCommonCell[pointI] = false;
@@ -476,6 +504,19 @@ int findClosestPoints
          orEqOp<bool>(),
          false                      // null value
     );
+
+    // Closest points 1 and 2 must exist after the sync
+    forAll (mesh.points(), pointI)
+    {
+        if (closestPoints1[pointI] == UNDEF_VECTOR)
+        {
+            FatalError << "Failed to find cLabel1 for pointI " << pointI << " at " << mesh.points()[pointI] << endl << abort(FatalError);
+        }
+        if (closestPoints2[pointI] == UNDEF_VECTOR)
+        {
+            FatalError << "Failed to find cLabel2 for pointI " << pointI << " at " << mesh.points()[pointI] << endl << abort(FatalError);
+        }
+    }
 
     return 0;
 }
@@ -605,7 +646,8 @@ int restrictEdgeShortening
     pointField& origPoints,
     const double minEdgeLength,
     const bool totalMinFreeze,
-    boolList& isFrozenPoint
+    boolList& isFrozenPoint,
+    boolList& isTooShortEdgePoint
 )
 {
     forAll(origPoints, pointI)
@@ -636,6 +678,7 @@ int restrictEdgeShortening
         if (totalMinFreeze and (shortestLength < minEdgeLength))
         {
             isFrozenPoint[pointI] = true;
+            isTooShortEdgePoint[pointI] = true;
         }
 
         // Otherwise freeze only if edge length decreases and length
@@ -644,35 +687,11 @@ int restrictEdgeShortening
                  (shortestNewEdgeLength < shortestCurrentEdgeLength))
         {
             isFrozenPoint[pointI] = true;
+            isTooShortEdgePoint[pointI] = true;
         }
-
     }
 
     return 0;
-}
-
-
-// Calculate and return the maximum step length of the proposed new points
-
-double getProposedMaxStepLength
-(
-    const fvMesh& mesh,
-    const pointField& newPoints
-)
-{
-    double maxLength = 0.0;
-
-    forAll(mesh.points(), pointI)
-    {
-        const double length = mag(vector(newPoints[pointI] - mesh.points()[pointI]));
-
-        if (length > maxLength)
-            maxLength = length;
-    }
-
-    const double proposedMaxLength = returnReduce(maxLength, maxOp<double>());
-
-    return proposedMaxLength;
 }
 
 
@@ -687,61 +706,27 @@ int constrainMaxStepLength
     pointField& origPoints,
     const double maxStepLength,
     const double relStepFrac,
-    const bool doGlobalScaling
+    const scalarList& minEdgeLengths
 )
 {
-    // Copy original points for temporary working point field
-    tmp<pointField> tNewPoints(new pointField(mesh.nPoints(), Zero));
-    auto& newPoints = tNewPoints.ref();
+    // Copy original point locations for work area
+    vectorList newPoints(mesh.nPoints(), UNDEF_VECTOR);
 
     forAll(newPoints, pointI)
         newPoints[pointI] = origPoints[pointI];
 
-    // Global scaling factor is a means to scale down all point
-    // movements with a common factor. It is meant to allow centroidal
-    // smoothing to accelerate movement of points which need larger
-    // step sizes than surrounding points for stable smoothing. If
-    // global scaling factor is 1.0, then movement is scaled down by
-    // the relative step fraction only.
-
-    // Calculate global scaling factor from maximum proposed step size
-    // and maximum allowed step size.
-    const double proposedMaxLength = getProposedMaxStepLength(mesh, origPoints);
-
-    double globalScale = 1.0;
-    if (doGlobalScaling)
-    {
-        globalScale = min(1.0, maxStepLength / (proposedMaxLength * relStepFrac));
-    }
-
-    // Info << "Proposed maximum step length = " << proposedMaxLength << endl
-    //      << "Maximum allowed step length = " << maxStepLength << endl
-    //      << "Global scaling factor = " << globalScale << endl
-    //      << endl << endl;
-
     forAll(origPoints, pointI)
     {
-        // Scale down the length of the jump from current coordinates
-        // towards new coordinates if jump would be too long
         const vector cCoords = mesh.points()[pointI];
         const vector stepDir = origPoints[pointI] - cCoords;
+        const double stepLen = mag(stepDir);
+        const double maxStepLen = relStepFrac * min(maxStepLength, minEdgeLengths[pointI]);
 
-        // Max step length constraining if global scaling is disabled
-        if (! doGlobalScaling)
+        if (stepLen > maxStepLen)
         {
-            if (mag(stepDir) > maxStepLength)
-            {
-                globalScale = maxStepLength / (mag(stepDir) * relStepFrac);
-            }
-            else
-            {
-                globalScale = 1.0;
-            }
+            const vector normStep = stepDir / stepLen;
+            newPoints[pointI] = cCoords + maxStepLen * normStep;
         }
-
-        // Save the constrained point
-        const vector nCoords = cCoords + relStepFrac * globalScale * stepDir;
-        newPoints[pointI] = nCoords;
     }
 
     // Save new point coordinates to original point field
@@ -754,37 +739,32 @@ int constrainMaxStepLength
 }
 
 
-/////////////////////////////////////////////////////
-// Help functions for restrictMinEdgeAngleDecrease //
-/////////////////////////////////////////////////////
+///////////////////////////////////////////////////////
+// Help functions for restrictEdgeAngleDeterioration //
+///////////////////////////////////////////////////////
 
-// Calculate and return the edge-edge angle (in radians,
-// 0 < angle < pi) of two edges which share a common point
-// at coordinate cCoords. The two edge end point coordinates are
-// p1Coords and p2Coords.
+// Calculate sum of angles (in radians) between two edge unit vectors
+// and a center unit vector. Assumes unit length for all vectors.
 
-double edgeEdgeAngle
+double calcEdgeCenterEdgeAngle
 (
-    const vector cCoords,
-    const vector p1Coords,
-    const vector p2Coords
+    const vector p0,
+    const vector cC,
+    const vector p1
 )
 {
-    vector vec1 = (p1Coords - cCoords);
-    vector vec2 = (p2Coords - cCoords);
-    vec1 /= mag(vec1);
-    vec2 /= mag(vec2);
-
-    const double cosA = vec1 & vec2;
+    const double cosA0 = p0 & cC;
+    const double cosA1 = cC & p1;
 
     // Ensure cos angle is in sane range before calling arc cos
-    const double MAX = 0.99999;
-    const double cosAlpha = std::max(-MAX, std::min(MAX, cosA));
-    const double angle = std::acos(cosAlpha);
+    static const double MAX = 0.99999;
+    const double cosAlpha0 = std::max(-MAX, std::min(MAX, cosA0));
+    const double angle0 = std::acos(cosAlpha0);
+    const double cosAlpha1 = std::max(-MAX, std::min(MAX, cosA1));
+    const double angle1 = std::acos(cosAlpha1);
 
-    return angle;
+    return angle0 + angle1;
 }
-
 
 // Find the neighbour mesh point indices neighPI1 and neighPI2 for the
 // point with index pointI, where all points are part of face index
@@ -800,7 +780,7 @@ int getNeighbourPoints
 )
 {
     int i = 0;
-    const face facePoints = mesh.faces()[faceI];
+    const face& facePoints = mesh.faces()[faceI];  // LOCAL DEVIATION: reference, not a copy (performance only)
     const label nPoints = facePoints.size();
 
     forAll(facePoints, pointI)
@@ -830,97 +810,201 @@ int getNeighbourPoints
     return 0;
 }
 
-// Calculate and store the minimum edge angles of point with index
-// pointI for current mesh (minCAngleStorage) and a minimum for new
-// mesh points (minNAngleStorage).
 
-int calc_min_edge_angles
+// Restrict decrease of smallest edge-edge angles and increase of
+// largest edge-edge angles for edges from given point to neighbor
+// points
+
+// LOCAL DEVIATION (centroidalSmoothing): angle part of restrictEdgeAngle
+// split out so that the threaded path in restrictEdgeAngleDeterioration
+// uses the same code.
+double edgeCenterEdgeAngleDeg
+(
+    const pointField& newPoints,
+    const point faceCenter,
+    const label pointI,
+    const label neighPI1,
+    const label neighPI2
+)
+{
+    const point p0 = newPoints[pointI];
+    const vector v1t = newPoints[neighPI1] - p0;
+    const vector v1 = v1t / mag(v1t);
+    const vector v2t = newPoints[neighPI2] - p0;
+    const vector v2 = v2t / mag(v2t);
+    const vector vCt = faceCenter - p0;
+    const vector vC = vCt / mag(vCt);
+
+    const double angleRad = calcEdgeCenterEdgeAngle(v1, vC, v2);
+    return 180.0 * angleRad / M_PI;
+}
+
+int restrictEdgeAngle
 (
     const fvMesh& mesh,
     const pointField& newPoints,
+    boolList& isFrozenPoint,
+    boolList& isTooSmallEdgeAnglePoint,
+    boolList& isTooLargeEdgeAnglePoint,
+    const point faceCenter,
     const label pointI,
-    double *minCAngleStorage,
-    double *minNAngleStorage
+    const label neighPI1,
+    const label neighPI2,
+    const double minEdgeAngleInDegrees,
+    const double maxEdgeAngleInDegrees
 )
 {
-    // Current and new minimum angles
-    double minCAngle = DBL_MAX;
-    double minNAngle = DBL_MAX;
+    const double angleDeg =
+        edgeCenterEdgeAngleDeg(newPoints, faceCenter, pointI, neighPI1, neighPI2);
 
-    forAll(mesh.pointFaces()[pointI], pointFI)
+    // Freeze points if angle is not between allowed range
+    if (angleDeg < minEdgeAngleInDegrees)
     {
-        // For both edges connected at this point, find the other point index
-        label neighPI1 = 0;
-        label neighPI2 = 0;
-        const label faceI = mesh.pointFaces()[pointI][pointFI];
-        getNeighbourPoints(mesh, pointI, faceI, &neighPI1, &neighPI2);
-
-        // Current angle from current mesh
-        const vector cp0 = mesh.points()[pointI];
-        const vector cp1 = mesh.points()[neighPI1];
-        const vector cp2 = mesh.points()[neighPI2];
-        const double cAngle = edgeEdgeAngle(cp0, cp1, cp2);
-
-        // New angle from current mesh
-        const vector np0 = newPoints[pointI];
-        const double nAngle0 = edgeEdgeAngle(np0, cp1, cp2);
-
-        // New angle from new mesh points
-        const vector np1 = newPoints[neighPI1];
-        const vector np2 = newPoints[neighPI2];
-        const double nAngle1 = edgeEdgeAngle(np0, np1, np2);
-
-        // New angle from combination of current and new mesh points
-        // Note: These might not be really necessary, but do it for now
-        // for completeness sake.
-        const double nAngle2 = edgeEdgeAngle(np0, cp1, np2);
-        const double nAngle3 = edgeEdgeAngle(np0, np1, cp2);
-
-        // Use smallest of new angles.
-        const double nAngle = min(min(min(nAngle0, nAngle1), nAngle2), nAngle3);
-
-        // Update minimum values
-        if (cAngle < minCAngle)
-            minCAngle = cAngle;
-        if (nAngle < minNAngle)
-            minNAngle = nAngle;
+        isFrozenPoint[pointI] = true;
+        isFrozenPoint[neighPI1] = true;
+        isFrozenPoint[neighPI2] = true;
+        isTooSmallEdgeAnglePoint[pointI] = true;
+        isTooSmallEdgeAnglePoint[neighPI1] = true;
+        isTooSmallEdgeAnglePoint[neighPI2] = true;
     }
 
-    // Save minimum angles to storage
-    *minCAngleStorage = minCAngle;
-    *minNAngleStorage = minNAngle;
+    if (angleDeg > maxEdgeAngleInDegrees)
+    {
+        isFrozenPoint[pointI] = true;
+        isFrozenPoint[neighPI1] = true;
+        isFrozenPoint[neighPI2] = true;
+        isTooLargeEdgeAnglePoint[pointI] = true;
+        isTooLargeEdgeAnglePoint[neighPI1] = true;
+        isTooLargeEdgeAnglePoint[neighPI2] = true;
+    }
 
     return 0;
 }
 
-// Restrict decrease of smallest edge-edge angles when angle is below
-// minAngle (in degrees). This is meant to avoid creation of
-// self-intersections for concave features.
 
-int restrictMinEdgeAngleDecrease
+// Restrict decrease of smallest edge-edge angles and increase of
+// largest edge-edge angles when angle is below minAngle (in
+// degrees). This is meant to avoid creation of self-intersections and
+// concave faces.
+
+int restrictEdgeAngleDeterioration
 (
     const fvMesh& mesh,
-    pointField& origPoints,
+    pointField& newPoints,
     const double minEdgeAngleInDegrees,
-    boolList& isFrozenPoint
+    const double maxEdgeAngleInDegrees,
+    const boolList& isInternalPoint,
+    boolList& isFrozenPoint,
+    boolList& isTooSmallEdgeAnglePoint,
+    boolList& isTooLargeEdgeAnglePoint
 )
 {
-    forAll(origPoints, pointI)
+    // New frozen point storage
+    boolList newFrozenPoint = boolList(isFrozenPoint.size(), false);
+
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): performance only.
+    // With nThreads > 1 the angle test of every (point, face) pair is done
+    // on threads (it reads only newPoints and the current mesh), and the
+    // flags are then set on one thread in the original order, exactly as
+    // restrictEdgeAngle does. Flags are only ever set to true.
+    if (smoothMeshThreads::nThreads() > 1)
     {
-        if (isFrozenPoint[pointI])
-            continue;
+        const labelListList& pointFaces = mesh.pointFaces();
+        const vectorField& Cf = mesh.Cf();
+        const label nP = mesh.nPoints();
 
-        // Calculate current minimum angle and new minimum angle
-        double minCAngle;
-        double minNAngle;
-        calc_min_edge_angles(mesh, origPoints, pointI, &minCAngle, &minNAngle);
+        labelList offset(nP + 1, 0);
+        for (label pointI = 0; pointI < nP; ++pointI)
+        {
+            offset[pointI + 1] = offset[pointI] + pointFaces[pointI].size();
+        }
 
-        // If minimum angle is below threshold and would decrease,
-        // then freeze the point. Note: This allows angle to
-        // increase, so points are not frozen permanently.
-        const double smallAngle = M_PI * minEdgeAngleInDegrees / 180.0;
+        // 0: in range, 1: too small, 2: too large, 3: both
+        List<unsigned char> result(offset[nP], 0);
+        labelList neigh1(offset[nP], UNDEF_LABEL);
+        labelList neigh2(offset[nP], UNDEF_LABEL);
 
-        if ((minNAngle < smallAngle) and (minNAngle < minCAngle))
+        smoothMeshThreads::parallelFor
+        (
+            nP,
+            [&](const label pointI)
+            {
+                forAll(pointFaces[pointI], pointFI)
+                {
+                    const label slot = offset[pointI] + pointFI;
+                    const label faceI = pointFaces[pointI][pointFI];
+                    label neighPI1 = UNDEF_LABEL;
+                    label neighPI2 = UNDEF_LABEL;
+                    getNeighbourPoints(mesh, pointI, faceI, &neighPI1, &neighPI2);
+                    neigh1[slot] = neighPI1;
+                    neigh2[slot] = neighPI2;
+
+                    // Same computation as restrictEdgeAngle
+                    const double angleDeg = edgeCenterEdgeAngleDeg
+                    (
+                        newPoints, Cf[faceI], pointI, neighPI1, neighPI2
+                    );
+
+                    unsigned char r = 0;
+                    if (angleDeg < minEdgeAngleInDegrees) r |= 1;
+                    if (angleDeg > maxEdgeAngleInDegrees) r |= 2;
+                    result[slot] = r;
+                }
+            }
+        );
+
+        for (label pointI = 0; pointI < nP; ++pointI)
+        {
+            for (label slot = offset[pointI]; slot < offset[pointI + 1]; ++slot)
+            {
+                const label ids[3] = {pointI, neigh1[slot], neigh2[slot]};
+                if (result[slot] & 1)
+                {
+                    for (const label i : ids)
+                    {
+                        newFrozenPoint[i] = true;
+                        isTooSmallEdgeAnglePoint[i] = true;
+                    }
+                }
+                if (result[slot] & 2)
+                {
+                    for (const label i : ids)
+                    {
+                        newFrozenPoint[i] = true;
+                        isTooLargeEdgeAnglePoint[i] = true;
+                    }
+                }
+            }
+        }
+    }
+    else
+    forAll(mesh.points(), pointI)
+    {
+        // Loop through all faces at this point
+        forAll(mesh.pointFaces()[pointI], pointFI)
+        {
+            // For both face edges connected at this point, find the
+            // other end point indices
+            label neighPI1 = UNDEF_LABEL;
+            label neighPI2 = UNDEF_LABEL;
+            const label faceI = mesh.pointFaces()[pointI][pointFI];
+            getNeighbourPoints(mesh, pointI, faceI, &neighPI1, &neighPI2);
+
+            // Use current mesh face center. Note: Would be more
+            // accurate to calculate new face center from newPoints,
+            // but that would require extra computations. Let's see if
+            // this is accurate enough.
+            const point faceCenter = mesh.Cf()[faceI];
+
+            // Calculate angles and freeze points if needed
+            restrictEdgeAngle(mesh, newPoints, newFrozenPoint, isTooSmallEdgeAnglePoint, isTooLargeEdgeAnglePoint, faceCenter, pointI, neighPI1, neighPI2, minEdgeAngleInDegrees, maxEdgeAngleInDegrees);
+        }
+    }
+
+    // Add new frozen points
+    forAll(isFrozenPoint, pointI)
+    {
+        if (newFrozenPoint[pointI])
         {
             isFrozenPoint[pointI] = true;
         }
@@ -972,29 +1056,6 @@ int mapCurrentMinMaxFaceAnglesToPoints
     }
 
     return 0;
-}
-
-// Calculate sum of angles between two edge unit vectors and a center
-// unit vector. Assumes unit length for all vectors.
-
-double calcEdgeCenterEdgeAngle
-(
-    const vector p0,
-    const vector cC,
-    const vector p1
-)
-{
-    const double cosA0 = p0 & cC;
-    const double cosA1 = cC & p1;
-
-    // Ensure cos angle is in sane range before calling arc cos
-    static const double MAX = 0.99999;
-    const double cosAlpha0 = std::max(-MAX, std::min(MAX, cosA0));
-    const double angle0 = std::acos(cosAlpha0);
-    const double cosAlpha1 = std::max(-MAX, std::min(MAX, cosA1));
-    const double angle1 = std::acos(cosAlpha1);
-
-    return angle0 + angle1;
 }
 
 // Calculate minimum and maximum face angles from the collection of
@@ -1051,7 +1112,7 @@ int findCellFacePair
 {
     label face0I = UNDEF_LABEL;
     label face1I = UNDEF_LABEL;
-    static const int nInternalFaces = mesh.owner().size();
+    const int nInternalFaces = mesh.owner().size();  // LOCAL DEVIATION: not static (mesh changes between calls in snappy)
 
     forAll (cellFaces[cellI], cellFaceI)
     {
@@ -1142,11 +1203,16 @@ int calcMinMaxFaceAngleForEdge
     const int pointI1,
     const vector coords1,
     const int pointI2,
-    const vector coords2
+    const vector coords2,
+    const pointField* faceAveragesPtr = nullptr
 )
 {
     // Find all faces of this edge
-    const labelList edgeFaces = mesh.edgeFaces(edgeI);
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): stored edgeFaces
+    // and edgeCells addressing by reference instead of building and
+    // copying them per edge (performance only; min/max below do not
+    // depend on the order).
+    const labelList& edgeFaces = mesh.edgeFaces()[edgeI];
     const label nFaces = edgeFaces.size();
 
     const edge e = mesh.edges()[edgeI];
@@ -1177,14 +1243,24 @@ int calcMinMaxFaceAngleForEdge
     // where points are projected to, prior to angle calculation.
 
     // Calculate the projected face center vectors
-    vectorList pVecs(nFaces, UNDEF_VECTOR);  // projected coordinates
-    labelList faceIs(nFaces, UNDEF_LABEL);  // face indices of edge faces
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): reused
+    // per-thread buffers instead of five new lists per call (performance
+    // only; every used slot is written before it is read).
+    thread_local DynamicList<vector> pVecs;  // projected coordinates
+    thread_local DynamicList<label> faceIs;  // face indices of edge faces
+    pVecs.resize(nFaces);
+    faceIs.resize(nFaces);
 
     forAll(edgeFaces, edgeFaceI)
     {
         // Get face center coordinates
         const label faceI = edgeFaces[edgeFaceI];
-        const vector fCoords = calcFaceCenter(mesh, faceI, pointI1, coords1, pointI2, coords2);
+        const vector fCoords =
+        (
+            faceAveragesPtr
+          ? (*faceAveragesPtr)[faceI]
+          : calcFaceCenter(mesh, faceI, pointI1, coords1, pointI2, coords2)
+        );
 
         // Project face center to the plane
         const vector cf = cCoords - fCoords;
@@ -1204,11 +1280,14 @@ int calcMinMaxFaceAngleForEdge
     // exactly two faces for each cell, connected at the
     // edge. Search face indices for the face pairs.
 
-    const labelList edgeCells = mesh.edgeCells(edgeI);
+    const labelList& edgeCells = mesh.edgeCells()[edgeI];
     const int nCells = edgeCells.size();
-    labelList f0Is(nCells, UNDEF_LABEL);  // index of first face of the cell
-    labelList f1Is(nCells, UNDEF_LABEL);  // index of second face of the cell
-    vectorList cVecs(nCells, UNDEF_VECTOR);  // projected cell center coordinates
+    thread_local DynamicList<label> f0Is;  // index of first face of the cell
+    thread_local DynamicList<label> f1Is;  // index of second face of the cell
+    thread_local DynamicList<vector> cVecs;  // projected cell center coordinates
+    f0Is.resize(nCells);
+    f1Is.resize(nCells);
+    cVecs.resize(nCells);
 
     // Calculate, project and save projected cell center coordinates
     forAll(edgeCells, i)
@@ -1238,11 +1317,12 @@ int calcMinMaxFaceAngleForCurrentMeshEdge
     const labelListList& cellFaces,
     const label edgeI,
     double& minFaceAngle,
-    double& maxFaceAngle
+    double& maxFaceAngle,
+    const pointField* faceAveragesPtr = nullptr
 )
 {
     static const vector dummy = vector(0, 0, 0);
-    calcMinMaxFaceAngleForEdge(mesh, cellFaces, edgeI, minFaceAngle, maxFaceAngle, -1, dummy, -1, dummy);
+    calcMinMaxFaceAngleForEdge(mesh, cellFaces, edgeI, minFaceAngle, maxFaceAngle, -1, dummy, -1, dummy, faceAveragesPtr);
     return 0;
 }
 
@@ -1257,14 +1337,41 @@ int calcCurrentMinMaxFaceAnglesForEdges
     List<double>& maxFaceAnglesForEdges
 )
 {
-    forAll(mesh.edges(), edgeI)
-    {
-        double minAngle;
-        double maxAngle;
-        calcMinMaxFaceAngleForCurrentMeshEdge(mesh, cellFaces, edgeI, minAngle, maxAngle);
-        minFaceAnglesForEdges[edgeI] = minAngle;
-        maxFaceAnglesForEdges[edgeI] = maxAngle;
-    }
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): performance only.
+    // The point-average face centre of each face is computed once here
+    // (same summation as calcFaceCenter, so the same values) instead of
+    // once per edge of the face.
+    // Both loops below run on smoothMeshThreads (nThreads coefficient):
+    // every iteration writes only its own slot, so the values do not
+    // depend on the number of threads. The demand-driven addressing used
+    // inside is built here first, outside the threads.
+    mesh.edges();
+    mesh.edgeFaces();
+    mesh.edgeCells();
+    mesh.C();
+
+    pointField faceAverages(mesh.nFaces());
+    smoothMeshThreads::parallelFor
+    (
+        mesh.nFaces(),
+        [&](const label faceI)
+        {
+            faceAverages[faceI] = calcFaceCenter(mesh, faceI, -1, vector::zero, -1, vector::zero);
+        }
+    );
+
+    smoothMeshThreads::parallelFor
+    (
+        mesh.nEdges(),
+        [&](const label edgeI)
+        {
+            double minAngle;
+            double maxAngle;
+            calcMinMaxFaceAngleForCurrentMeshEdge(mesh, cellFaces, edgeI, minAngle, maxAngle, &faceAverages);
+            minFaceAnglesForEdges[edgeI] = minAngle;
+            maxFaceAnglesForEdges[edgeI] = maxAngle;
+        }
+    );
 
     return 0;
 }
@@ -1324,18 +1431,24 @@ int restrictFaceAngleDeterioration
     pointField& origPoints,
     const double minFaceAngleInDegrees,
     const double maxFaceAngleInDegrees,
-    boolList& isFrozenPoint
+    boolList& isFrozenPoint,
+    boolList& isTooSmallFaceAnglePoint,
+    boolList& isTooLargeFaceAnglePoint
 )
 {
     // Calculate minimum and maximum face angles for all edges from
     // current mesh
-    static const size_t nEdges = size_t(mesh.nEdges());
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): nEdges and
+    // nPoints were "static const", i.e. taken from the first mesh in the
+    // process. Inside snappy the smoother runs on more than one mesh
+    // (smoothStage both); a different size would give wrong-size lists.
+    const size_t nEdges = size_t(mesh.nEdges());
     List<double> currentMinAnglesForEdges(nEdges, GREAT);
     List<double> currentMaxAnglesForEdges(nEdges, GREAT);
     calcCurrentMinMaxFaceAnglesForEdges(mesh, cellFaces, currentMinAnglesForEdges, currentMaxAnglesForEdges);
 
     // Map face angle information from edges to points
-    static const size_t nPoints = size_t(mesh.nPoints());
+    const size_t nPoints = size_t(mesh.nPoints());
     List<double> currentMinAnglesForPoints(nPoints, GREAT);
     List<double> currentMaxAnglesForPoints(nPoints, GREAT);
     mapCurrentMinMaxFaceAnglesToPoints(mesh, currentMinAnglesForEdges, currentMaxAnglesForEdges, currentMinAnglesForPoints, currentMaxAnglesForPoints);
@@ -1345,6 +1458,143 @@ int restrictFaceAngleDeterioration
     // recursive neighbour freezing. Use of stack is needed, since
     // list of items to be processed is modified on the run.
     std::stack<label> pointStack;
+
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): performance only,
+    // same frozen points. The walk below is sequential and order dependent
+    // and is unchanged. With nThreads > 1 the angle evaluations it is
+    // expected to need are done beforehand on threads. During the walk:
+    // - mesh points, origPoints and the current angles are not modified,
+    //   and frozen flags only go from false to true, so an evaluation is
+    //   a pure function of its arguments;
+    // - the only order-dependent argument is the position of the centre
+    //   point: origPoints[pointI] or its current position. That choice is
+    //   tracked by an explicit flag (nIsOrig), never by comparing
+    //   coordinates, and a precomputed value is used only when the flag
+    //   equals the one it was computed for; otherwise it is evaluated as
+    //   before.
+    // Compile with -DSMOOTHMESH_VERIFY_FACEANGLE_CACHE to recompute every
+    // precomputed value used and abort on any bitwise difference.
+    const double smallAngle0 = M_PI * minFaceAngleInDegrees / 180.0;
+    const double largeAngle0 = M_PI * maxFaceAngleInDegrees / 180.0;
+    const bool useCache = (smoothMeshThreads::nThreads() > 1);
+
+    boolList hasCache;          // point was precomputed
+    boolList step2Done;         // self-move angles computed
+    List<double> step2Min, step2Max;
+    boolList predIsOrig;        // centre position used for neighbour values
+    labelList neighOffset;      // into the per-neighbour arrays
+    boolList neighDone;
+    List<double> neighMin, neighMax;
+
+    if (useCache)
+    {
+        const labelListList& pointPoints = mesh.pointPoints();
+        mesh.pointEdges();
+        mesh.edges();
+        mesh.edgeFaces();
+        mesh.edgeCells();
+        mesh.C();
+
+        const label nP = mesh.nPoints();
+        hasCache.setSize(nP, false);
+        step2Done.setSize(nP, false);
+        step2Min.setSize(nP, 0.0);
+        step2Max.setSize(nP, 0.0);
+        predIsOrig.setSize(nP, false);
+        neighOffset.setSize(nP + 1, 0);
+
+        DynamicList<label> cachePoints;
+        for (label pointI = 0; pointI < nP; ++pointI)
+        {
+            neighOffset[pointI + 1] = neighOffset[pointI];
+            if
+            (
+                (currentMinAnglesForPoints[pointI] > smallAngle0)
+            and (currentMaxAnglesForPoints[pointI] < largeAngle0)
+            )
+            {
+                continue;
+            }
+            hasCache[pointI] = true;
+            cachePoints.push_back(pointI);
+            neighOffset[pointI + 1] += pointPoints[pointI].size();
+        }
+        const label nSlots = neighOffset[nP];
+        neighDone.setSize(nSlots, false);
+        neighMin.setSize(nSlots, 0.0);
+        neighMax.setSize(nSlots, 0.0);
+
+        smoothMeshThreads::parallelFor
+        (
+            cachePoints.size(),
+            [&](const label i)
+            {
+                const label pointI = cachePoints[i];
+                const vector cCoords = mesh.points()[pointI];
+
+                // Frozen at entry stays frozen: centre at current position
+                bool isOrig = !isFrozenPoint[pointI];
+                const vector oCoords = origPoints[pointI];
+
+                if (isOrig && (oCoords != cCoords))
+                {
+                    double mn, mx;
+                    calcMinMaxFaceAngleForPoint(mesh, cellFaces, pointI, oCoords, -1, oCoords, mn, mx);
+                    step2Min[pointI] = mn;
+                    step2Max[pointI] = mx;
+                    step2Done[pointI] = true;
+
+                    // Predicted self freeze (same tests as the walk)
+                    if
+                    (
+                        ((mn < smallAngle0) and (mn < currentMinAnglesForPoints[pointI]))
+                     or ((mx > largeAngle0) and (mx > currentMaxAnglesForPoints[pointI]))
+                    )
+                    {
+                        isOrig = false;
+                    }
+                }
+                predIsOrig[pointI] = isOrig;
+                const vector nCoords = (isOrig ? oCoords : cCoords);
+
+                forAll(pointPoints[pointI], pointNI)
+                {
+                    const label neighPointI = pointPoints[pointI][pointNI];
+                    const vector neighCoords = origPoints[neighPointI];
+                    // Frozen at entry: never evaluated in the walk
+                    if (isFrozenPoint[neighPointI])
+                        continue;
+                    if (neighCoords == mesh.points()[neighPointI])
+                        continue;
+
+                    const label slot = neighOffset[pointI] + pointNI;
+                    double mn, mx;
+                    calcMinMaxFaceAngleForPoint(mesh, cellFaces, pointI, nCoords, neighPointI, neighCoords, mn, mx);
+                    neighMin[slot] = mn;
+                    neighMax[slot] = mx;
+                    neighDone[slot] = true;
+                }
+            }
+        );
+    }
+
+#ifdef SMOOTHMESH_VERIFY_FACEANGLE_CACHE
+    label nCacheHit = 0, nCacheMiss = 0;
+    #define SMOOTHMESH_CHECK_CACHED(mn, mx, ...)                              \
+    {                                                                         \
+        double vmn, vmx;                                                      \
+        calcMinMaxFaceAngleForPoint(__VA_ARGS__, vmn, vmx);                   \
+        if (std::memcmp(&vmn, &mn, sizeof(double)) != 0                       \
+         || std::memcmp(&vmx, &mx, sizeof(double)) != 0)                      \
+        {                                                                     \
+            FatalError << "Face angle cache mismatch at point " << pointI     \
+                << abort(FatalError);                                         \
+        }                                                                     \
+        ++nCacheHit;                                                          \
+    }
+#else
+    #define SMOOTHMESH_CHECK_CACHED(mn, mx, ...)
+#endif
 
     // Initialize stack with all points. Angle calculation must be
     // made for all points, also boundary points, in order to be able
@@ -1370,11 +1620,15 @@ int restrictFaceAngleDeterioration
 
         const vector cCoords = mesh.points()[pointI];
         vector nCoords = origPoints[pointI];
+        bool nIsOrig = true;  // LOCAL DEVIATION: tracks nCoords (see above)
 
         // If this point is already frozen, set coordinates to current
         // mesh coordinates
         if (isFrozenPoint[pointI])
+        {
             nCoords = cCoords;
+            nIsOrig = false;
+        }
 
         // 2. Calculate new face angles for this point, if it's not
         // frozen. This point is hypothetically moved to new
@@ -1386,16 +1640,39 @@ int restrictFaceAngleDeterioration
         {
             double newMinFaceAngle;
             double newMaxFaceAngle;
-            calcMinMaxFaceAngleForPoint(mesh, cellFaces, pointI, nCoords, -1, nCoords, newMinFaceAngle, newMaxFaceAngle);
+            // Here nIsOrig is true: same arguments as the precomputed value
+            if (useCache && hasCache[pointI] && step2Done[pointI])
+            {
+                newMinFaceAngle = step2Min[pointI];
+                newMaxFaceAngle = step2Max[pointI];
+                SMOOTHMESH_CHECK_CACHED(newMinFaceAngle, newMaxFaceAngle, mesh, cellFaces, pointI, nCoords, -1, nCoords)
+            }
+            else
+            {
+#ifdef SMOOTHMESH_VERIFY_FACEANGLE_CACHE
+                if (useCache) ++nCacheMiss;
+#endif
+                calcMinMaxFaceAngleForPoint(mesh, cellFaces, pointI, nCoords, -1, nCoords, newMinFaceAngle, newMaxFaceAngle);
+            }
 
-            if (((newMinFaceAngle < smallAngle) and
-                (newMinFaceAngle < currentMinAnglesForPoints[pointI])) or
-                ((newMaxFaceAngle > largeAngle) and
-                (newMaxFaceAngle > currentMaxAnglesForPoints[pointI])))
+            if ((newMinFaceAngle < smallAngle) and
+                (newMinFaceAngle < currentMinAnglesForPoints[pointI]))
             {
                 // Freeze this point (self freeze)
                 nCoords = cCoords;
+                nIsOrig = false;
                 isFrozenPoint[pointI] = true;
+                isTooSmallFaceAnglePoint[pointI] = true;
+            }
+
+            if ((newMaxFaceAngle > largeAngle) and
+                (newMaxFaceAngle > currentMaxAnglesForPoints[pointI]))
+            {
+                // Freeze this point (self freeze)
+                nCoords = cCoords;
+                nIsOrig = false;
+                isFrozenPoint[pointI] = true;
+                isTooLargeFaceAnglePoint[pointI] = true;
             }
         }
 
@@ -1416,15 +1693,43 @@ int restrictFaceAngleDeterioration
 
             double newMinFaceAngle;
             double newMaxFaceAngle;
-            calcMinMaxFaceAngleForPoint(mesh, cellFaces, pointI, nCoords, neighPointI, neighCoords, newMinFaceAngle, newMaxFaceAngle);
+            if
+            (
+                useCache && hasCache[pointI]
+             && (nIsOrig == predIsOrig[pointI])
+             && neighDone[neighOffset[pointI] + pointNI]
+            )
+            {
+                newMinFaceAngle = neighMin[neighOffset[pointI] + pointNI];
+                newMaxFaceAngle = neighMax[neighOffset[pointI] + pointNI];
+                SMOOTHMESH_CHECK_CACHED(newMinFaceAngle, newMaxFaceAngle, mesh, cellFaces, pointI, nCoords, neighPointI, neighCoords)
+            }
+            else
+            {
+#ifdef SMOOTHMESH_VERIFY_FACEANGLE_CACHE
+                if (useCache) ++nCacheMiss;
+#endif
+                calcMinMaxFaceAngleForPoint(mesh, cellFaces, pointI, nCoords, neighPointI, neighCoords, newMinFaceAngle, newMaxFaceAngle);
+            }
 
-            if (((newMinFaceAngle < smallAngle) and
-                (newMinFaceAngle < currentMinAnglesForPoints[pointI])) or
-                ((newMaxFaceAngle > largeAngle) and
-                (newMaxFaceAngle > currentMaxAnglesForPoints[pointI])))
+            if ((newMinFaceAngle < smallAngle) and
+                (newMinFaceAngle < currentMinAnglesForPoints[pointI]))
             {
                 // Freeze the neighbour point (neighbour freeze)
                 isFrozenPoint[neighPointI] = true;
+                isTooSmallFaceAnglePoint[neighPointI] = true;
+
+                // Add neighbour point index to stack list, as it
+                // needs to be (re)checked after neighbour freezing
+                pointStack.push(neighPointI);
+            }
+
+            if ((newMaxFaceAngle > largeAngle) and
+                (newMaxFaceAngle > currentMaxAnglesForPoints[pointI]))
+            {
+                // Freeze the neighbour point (neighbour freeze)
+                isFrozenPoint[neighPointI] = true;
+                isTooLargeFaceAnglePoint[neighPointI] = true;
 
                 // Add neighbour point index to stack list, as it
                 // needs to be (re)checked after neighbour freezing
@@ -1433,9 +1738,14 @@ int restrictFaceAngleDeterioration
         }
     }
 
+#ifdef SMOOTHMESH_VERIFY_FACEANGLE_CACHE
+    Pout<< "Face angle cache: verified hits " << nCacheHit
+        << " misses " << nCacheMiss << endl;
+#endif
+    #undef SMOOTHMESH_CHECK_CACHED
+
     return 0;
 }
-
 
 // Help function to get patch numbers from a given command line option
 
@@ -1478,6 +1788,7 @@ labelList getPatchIdsForOption
 int getMeshStats
 (
     const fvMesh& mesh,
+    scalarList& minEdgeLengths,
     double& minEdgeLength,
     double& maxEdgeLength,
     double& meshPerimeter
@@ -1492,6 +1803,11 @@ int getMeshStats
     double bbMinZ = VGREAT;
     double bbMaxZ = -VGREAT;
 
+    forAll(minEdgeLengths, pointI)
+    {
+        minEdgeLengths[pointI] = VGREAT;
+    }
+
     forAll(mesh.edges(), edgeI)
     {
         const edge e = mesh.edges()[edgeI];
@@ -1502,6 +1818,11 @@ int getMeshStats
         const vector endCoords = mesh.points()[endI];
 
         const double length = mag(vector(endCoords - startCoords));
+
+        if (length < minEdgeLengths[startI])
+            minEdgeLengths[startI] = length;
+        if (length < minEdgeLengths[endI])
+            minEdgeLengths[endI] = length;
 
         if (length < minLength)
             minLength = length;
@@ -1523,6 +1844,16 @@ int getMeshStats
         if (endCoords[1] > bbMaxY) { bbMaxY = endCoords[1]; }
         if (endCoords[2] > bbMaxZ) { bbMaxZ = endCoords[2]; }
     }
+
+    // Synchronize and combine the list of frozen points
+    syncTools::syncPointList
+    (
+        mesh,
+        minEdgeLengths,
+        minEqOp<scalar>(),
+        VGREAT               // null value
+    );
+
 
     const double meshMinLength = returnReduce(minLength, minOp<double>());
     const double meshMaxLength = returnReduce(maxLength, maxOp<double>());
@@ -1548,15 +1879,18 @@ double calculateResidual
     const fvMesh& mesh,
     const pointField& newPoints,
     const boolList& isInternalPoint,
-    const double maxStepLength
+    const double maxStepLength,
+    const double relStepFrac,
+    const scalarList& minEdgeLengths
 )
 {
     scalar maxStep = ZERO;
 
     forAll(isInternalPoint, pointI)
     {
+        const double maxStepLen = relStepFrac * min(maxStepLength, minEdgeLengths[pointI]);
         const scalar distance =
-            mag(newPoints[pointI] - mesh.points()[pointI]) / maxStepLength;
+            mag(newPoints[pointI] - mesh.points()[pointI]) / maxStepLen;
 
         if (distance > maxStep)
         {
@@ -1851,28 +2185,36 @@ int main(int argc, char *argv[])
             << endl;
     }
 
+    // Storage for shortest edge length for points
+    scalarList minEdgeLengths(mesh.nPoints(), Zero);
+
     double meshMinEdgeLength;
     double meshMaxEdgeLength;
     double meshPerimeter;
-    getMeshStats(mesh, meshMinEdgeLength, meshMaxEdgeLength, meshPerimeter);
+    getMeshStats(mesh, minEdgeLengths, meshMinEdgeLength, meshMaxEdgeLength, meshPerimeter);
 
     // Default minimum edge length is smaller than the minimum edge
     // length from initial mesh to allow good boundary smoothing
     double minEdgeLength =
-        args.optionLookupOrDefault("minEdgeLength", 0.5 * meshMinEdgeLength);
+        args.optionLookupOrDefault("minEdgeLength", 0.2 * meshMinEdgeLength);
 
     double maxStepLength =
-        args.optionLookupOrDefault("maxStepLength", 0.3 * minEdgeLength);
+        // Use the original global limit for step length
+        // args.optionLookupOrDefault("maxStepLength", 0.3 * minEdgeLength);
 
-    if (maxStepLength > 0.5 * minEdgeLength)
-    {
-        Info << "WARNING: The maximum allowed step length is more "
-             << "than half of the minimum edge length! This may "
-             << "cause unstability in smoothing." << endl << endl;
-    }
+        // Use local step length control in constrainMaxStepLength()
+        // by making maxStepLength very large (see issue #19)
+        args.optionLookupOrDefault("maxStepLength", VGREAT);
+
+    // if (maxStepLength > 0.5 * minEdgeLength)
+    // {
+    //     Info << "WARNING: The maximum allowed step length is more "
+    //          << "than half of the minimum edge length! This may "
+    //          << "cause unstability in smoothing." << endl << endl;
+    // }
 
     double relStepFrac =
-        args.optionLookupOrDefault("relStepFrac", 0.5);
+        args.optionLookupOrDefault("relStepFrac", 0.3);
 
     bool totalMinFreeze =
         args.optionLookupOrDefault("totalMinFreeze", false);
@@ -1908,7 +2250,7 @@ int main(int argc, char *argv[])
         args.optionLookupOrDefault("internalSmoothingBlendingFraction", 0.0);
 
     double relTol =
-        args.optionLookupOrDefault("relTol", 0.02);
+        args.optionLookupOrDefault("relTol", 0.01);
 
     label centroidalIters =
         args.optionLookupOrDefault("centroidalIters", 1000);
@@ -2008,6 +2350,13 @@ int main(int argc, char *argv[])
     // move during smoothing). This list is synced among processors.
     boolList isFrozenPoint(mesh.nPoints(), false);
 
+    // Storage of different reasons for point freezing
+    boolList isTooShortEdgePoint(mesh.nPoints(), false);
+    boolList isTooSmallEdgeAnglePoint(mesh.nPoints(), false);
+    boolList isTooLargeEdgeAnglePoint(mesh.nPoints(), false);
+    boolList isTooSmallFaceAnglePoint(mesh.nPoints(), false);
+    boolList isTooLargeFaceAnglePoint(mesh.nPoints(), false);
+
     // A list of point label lists to indicate cell sharing. Used in
     // aspectRatioSmoothing.
     Info << "Starting to build pointNeighPoints (this may take some time)" << endl;
@@ -2019,6 +2368,10 @@ int main(int argc, char *argv[])
     // faces) for all cells
     labelListList cellFaces(mesh.nCells());
     generateCellFaces(mesh, cellFaces);
+
+    // Target edge mesh edge indices for feature edge points
+    labelList closestEdgeIs;
+    labelList closestNeighborEdgeIs;
 
     // Check prerequisites for carrying out boundary layer treatment
     bool doLayerTreatment = false;
@@ -2036,7 +2389,7 @@ int main(int argc, char *argv[])
     // isFeatureEdgePoint between consequent runs.
     // Using labelIOList because there is no boolIOList.
 
-    labelIOList isCornerPointIO
+    pointScalarField isCornerPointIO
     (
         IOobject
         (
@@ -2044,13 +2397,14 @@ int main(int argc, char *argv[])
             runTime.name(),
             mesh,
             IOobject::READ_IF_PRESENT,
-            IOobject::AUTO_WRITE,
+            IOobject::NO_WRITE,
             true
         ),
-        labelList(mesh.nPoints(), 0)
+        pointMesh::New(mesh),
+        dimensionedScalar(dimless, 0)
     );
 
-    labelIOList isFeatureEdgePointIO
+    pointScalarField isFeatureEdgePointIO
     (
         IOobject
         (
@@ -2058,17 +2412,21 @@ int main(int argc, char *argv[])
             runTime.name(),
             mesh,
             IOobject::READ_IF_PRESENT,
-            IOobject::AUTO_WRITE,
+            IOobject::NO_WRITE,
             true
         ),
-        labelList(mesh.nPoints(), 0)
+        pointMesh::New(mesh),
+        dimensionedScalar(dimless, 0)
     );
 
-    // Determine do the labelIOLists contain classification data
-    bool labelIOListsHaveData = false;
-    if ((findIndex(isCornerPointIO, 1) >= 0) or (findIndex(isFeatureEdgePointIO, 1) >= 0))
+    // Determine do the pointScalarFields contain classification data
+    bool foundClassificationDataInFiles = false;
+    const label nCorners = gMax(isCornerPointIO);
+    const label nFeatureEdges = gMax(isFeatureEdgePointIO);
+
+    if ((nCorners > 0) or (nFeatureEdges > 0))
     {
-        labelIOListsHaveData = true;
+        foundClassificationDataInFiles = true;
         Info << "Found corners and feature edges in isCornerPoint and isFeatureEdgePoint files" << endl << endl;
     }
     else
@@ -2079,7 +2437,7 @@ int main(int argc, char *argv[])
     // Check prerequisites for carrying out boundary point smoothing
     bool doBoundarySmoothing = false;
     if ((fileExists(targetSurfacesFileString)) and
-        ((fileExists(initEdgesFileString)) or (labelIOListsHaveData)) and
+        ((fileExists(initEdgesFileString)) or (foundClassificationDataInFiles)) and
         (smoothingPatchIds.size() > 0))
     {
         doBoundarySmoothing = true;
@@ -2161,14 +2519,14 @@ int main(int argc, char *argv[])
 
         // Check sanity of edge meshes
         Info << "Checking initial edge mesh sanity" << endl;
-        checkEdgeMeshSanity(initEdges, meshMinEdgeLength, meshPerimeter);
+        checkEdgeMeshSanity(initEdges, meshMinEdgeLength, meshPerimeter, 0.5);
         Info << "Checking target edge mesh sanity" << endl;
-        checkEdgeMeshSanity(targetEdges, meshMinEdgeLength, meshPerimeter);
+        checkEdgeMeshSanity(targetEdges, meshMinEdgeLength, meshPerimeter, 10.0);
 
         // Generate indices for target edge mesh edge strings
-        Info << endl << "Starting to build targetEdgeStrings" << endl;
-        const label nStrings = findEdgeMeshStrings(targetEdgeStrings, targetEdges);
-        Info << "Detected number of target edge mesh strings: " << nStrings + 1 << endl << endl;
+        Info << endl << "Starting to build targetEdgeStrings (this may take a while)" << endl;
+        findEdgeMeshStrings(targetEdgeStrings, targetEdges);
+        Info << endl;
     }
     else
     {
@@ -2201,7 +2559,7 @@ int main(int argc, char *argv[])
         isFeatureEdgePointIO,
         isCornerPoint,
         isCornerPointIO,
-        labelIOListsHaveData,
+        foundClassificationDataInFiles,
         cornerPoints,
         isLayerSurfacePoint,
         isSmoothingSurfacePoint,
@@ -2227,6 +2585,9 @@ int main(int argc, char *argv[])
                 Pout << "WARNING: Froze a sharp boundary edge point which is not on a feature edge: pointI " << pointI << " at " << mesh.points()[pointI] << endl;
             }
         }
+
+        closestEdgeIs.setSize(mesh.nPoints(), UNDEF_LABEL);
+        closestNeighborEdgeIs.setSize(mesh.nPoints(), UNDEF_LABEL);
     }
 
     // Find target edge string indices for points (used in feature
@@ -2241,10 +2602,11 @@ int main(int argc, char *argv[])
             }
 
             point dummyPoint;
-            label dummy, dummy2;
-            label pointStringI = UNDEF_LABEL;
-            findClosestEdgeInfo(mesh.points()[pointI], targetEdges, -1, targetEdgeStrings, distanceTolerance, dummyPoint, dummy, pointStringI, dummy2);
+            label dummy, pointStringI, closestEdgeI, closestNeighborEdgeI;
+            findClosestEdgeInfo(mesh.points()[pointI], targetEdges, labelList(), -1, targetEdgeStrings, distanceTolerance, dummyPoint, closestEdgeI, pointStringI, dummy, closestNeighborEdgeI);
             pointStrings[pointI] = pointStringI;
+            closestEdgeIs[pointI] = closestEdgeI;
+            closestNeighborEdgeIs[pointI] = closestNeighborEdgeI;
         }
     }
 
@@ -2265,19 +2627,22 @@ int main(int argc, char *argv[])
         // Recalculate point normals
         calculateBoundaryPointNormals(mesh, pointNormals, isSharpEdgePoint);
 
+        // Update local min edge lengths
+        getMeshStats(mesh, minEdgeLengths, meshMinEdgeLength, meshMaxEdgeLength, meshPerimeter);
+
         // Calculate new point locations using centroidal smoothing
         tmp<pointField> tCentroidalPoints = centroidalSmoothing(mesh, isInternalPoint, doBoundarySmoothing);
         pointField& centroidalPoints = tCentroidalPoints.ref();
 
         // Constrain absolute length of jump to new coordinates, to stabilize smoothing
-        // constrainMaxStepLength(mesh, centroidalPoints, maxStepLength, relStepFrac, false);
+        // constrainMaxStepLength(mesh, centroidalPoints, maxStepLength, relStepFrac, minEdgeLengths);
 
         // Blend centroidal points with points from aspect ratio smoothing
         tmp<pointField> tNewPoints = aspectRatioSmoothing(mesh, isInternalPoint, centroidalPoints, pointNeighPoints);
         pointField& newPoints = tNewPoints.ref();
 
         // Constrain absolute length of jump to new coordinates, to stabilize smoothing
-        constrainMaxStepLength(mesh, newPoints, maxStepLength, relStepFrac, false);
+        constrainMaxStepLength(mesh, newPoints, maxStepLength, relStepFrac, minEdgeLengths);
 
         // Optional boundary layer treatment
         if (doLayerTreatment)
@@ -2301,7 +2666,7 @@ int main(int argc, char *argv[])
             );
 
             // Constrain absolute length of jump to new coordinates, to stabilize smoothing
-            constrainMaxStepLength(mesh, newPoints, maxStepLength, relStepFrac, false);
+            constrainMaxStepLength(mesh, newPoints, maxStepLength, relStepFrac, minEdgeLengths);
         }
 
         if (doBoundarySmoothing)
@@ -2327,11 +2692,13 @@ int main(int argc, char *argv[])
                 pointStrings,
                 isSharpEdgePoint,
                 distanceTolerance,
+                closestEdgeIs,
+                closestNeighborEdgeIs,
                 isFrozenPoint
             );
 
             // Constrain absolute length of jump to new coordinates, to stabilize smoothing
-            // constrainMaxStepLength(mesh, newPoints, maxStepLength, relStepFrac, false);
+            // constrainMaxStepLength(mesh, newPoints, maxStepLength, relStepFrac, minEdgeLengths);
 
             // Use the locations of first cell layer points for
             // projecting points to boundary surfaces
@@ -2352,48 +2719,62 @@ int main(int argc, char *argv[])
             );
 
             // Constrain absolute length of jump to new coordinates, to stabilize smoothing
-            constrainMaxStepLength(mesh, newPoints, maxStepLength, relStepFrac, false);
+            constrainMaxStepLength(mesh, newPoints, maxStepLength, relStepFrac, minEdgeLengths);
         }
 
         // Avoid shortening of short edge length
-        restrictEdgeShortening(mesh, newPoints, minEdgeLength, totalMinFreeze, isFrozenPoint);
+        restrictEdgeShortening(mesh, newPoints, minEdgeLength, totalMinFreeze, isFrozenPoint, isTooShortEdgePoint);
 
         if (edgeAngleConstraint)
         {
-            // Restrict decrease of smallest edge-edge angle
-            restrictMinEdgeAngleDecrease(mesh, newPoints, minAngle, isFrozenPoint);
+            // Restrict deterioration of edge-edge angles
+            restrictEdgeAngleDeterioration(mesh, newPoints, minAngle, maxAngle, isInternalPoint, isFrozenPoint, isTooSmallEdgeAnglePoint, isTooLargeEdgeAnglePoint);
         }
 
         if (faceAngleConstraint)
         {
             // Restrict deterioration of face-face angles
-            restrictFaceAngleDeterioration(mesh, cellFaces, newPoints, minAngle, maxAngle, isFrozenPoint);
+            restrictFaceAngleDeterioration(mesh, cellFaces, newPoints, minAngle, maxAngle, isFrozenPoint, isTooSmallFaceAnglePoint, isTooLargeFaceAnglePoint);
         }
 
-        // Synchronize and combine the list of frozen points
-        syncTools::syncPointList
-        (
-            mesh,
-            isFrozenPoint,
-            orEqOp<bool>(),
-            false               // null value
-        );
-
-        // Restore original coordinates for frozen points and boundary
-        // points which are not to be smoothened
-        label nFrozenPoints = 0;
+        // Freeze boundary points which are not to be smoothened
         forAll(newPoints, pointI)
         {
-            if ((isFrozenPoint[pointI]) or ((! isInternalPoint[pointI]) and (! isSmoothingSurfacePoint[pointI])))
+            if ((! isInternalPoint[pointI]) and (! isSmoothingSurfacePoint[pointI]))
             {
-                newPoints[pointI] = mesh.points()[pointI];
-                ++nFrozenPoints;
+                isFrozenPoint[pointI] = true;
             }
         }
 
-        // Calculate and print residual
-        const double res = calculateResidual(mesh, newPoints, isInternalPoint, maxStepLength);
-        Info << "Smoothing iteration=" << (i + 1) << " nFrozenPoints=" << returnReduce(nFrozenPoints, sumOp<label>()) << " residual=" << res << endl;
+        // Synchronize and combine the list of frozen points
+        syncPL(isFrozenPoint, orEqOp<bool>(), false);
+        syncPL(isTooShortEdgePoint, orEqOp<bool>(), false);
+        syncPL(isTooSmallEdgeAnglePoint, orEqOp<bool>(), false);
+        syncPL(isTooLargeEdgeAnglePoint, orEqOp<bool>(), false);
+        syncPL(isTooSmallFaceAnglePoint, orEqOp<bool>(), false);
+        syncPL(isTooLargeFaceAnglePoint, orEqOp<bool>(), false);
+
+        // Restore original coordinates for all frozen points
+        forAll(newPoints, pointI)
+        {
+            if (isFrozenPoint[pointI])
+            {
+                newPoints[pointI] = mesh.points()[pointI];
+            }
+        }
+
+        // Print iteration, statistics and residual
+        const double res = calculateResidual(mesh, newPoints, isInternalPoint, maxStepLength, relStepFrac, minEdgeLengths);
+
+        Info << "Smoothing iteration=" << (i + 1)
+             << " nFrozenPoints=" << countAndReduceTrues(isFrozenPoint)
+             << " (SE=" << countAndReduceTrues(isTooShortEdgePoint)
+             << ",SEA=" << countAndReduceTrues(isTooSmallEdgeAnglePoint)
+             << ",LEA=" << countAndReduceTrues(isTooLargeEdgeAnglePoint)
+             << ",SFA=" << countAndReduceTrues(isTooSmallFaceAnglePoint)
+             << ",LFA=" << countAndReduceTrues(isTooLargeFaceAnglePoint)
+             << ") residual=" << res
+             << endl;
 
         // Push coordinates to mesh
         mesh.movePoints(tNewPoints);
@@ -2428,6 +2809,17 @@ int main(int argc, char *argv[])
                  << endl << endl;
 
             mesh.write();
+
+            // Save pointFields for debugging
+            writeBoolListAsPointField(mesh, runTime, isFrozenPoint ,"isFrozenPoint");
+            writeBoolListAsPointField(mesh, runTime, isFeatureEdgePoint ,"isFeatureEdgePoint");
+            writeBoolListAsPointField(mesh, runTime, isCornerPoint ,"isCornerPoint");
+            writeBoolListAsPointField(mesh, runTime, isSharpEdgePoint ,"isSharpEdgePoint");
+            writeBoolListAsPointField(mesh, runTime, isTooShortEdgePoint, "isTooShortEdge");
+            writeBoolListAsPointField(mesh, runTime, isTooSmallEdgeAnglePoint, "isTooSmallEdgeAngle");
+            writeBoolListAsPointField(mesh, runTime, isTooLargeEdgeAnglePoint, "isTooLargeEdgeAngle");
+            writeBoolListAsPointField(mesh, runTime, isTooSmallFaceAnglePoint, "isTooSmallFaceAngle");
+            writeBoolListAsPointField(mesh, runTime, isTooLargeFaceAnglePoint, "isTooLargeFaceAngle");
         }
 
         if (stopIteration)

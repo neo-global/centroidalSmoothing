@@ -25,24 +25,26 @@ labelList getPatchPointIndices
     const label patchI
 )
 {
-    labelList pointIs;
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): bitSet for the
+    // "already added" test and no one-by-one List::append (was quadratic
+    // in the patch size). Same points, same order.
+    DynamicList<label> pointIs;
+    bitSet isAdded(mesh.nPoints());
 
     const label startI = mesh.boundary()[patchI].start();
     const label endI = startI + mesh.boundary()[patchI].Cf().size();
 
     for (label faceI = startI; faceI < endI; faceI++)
     {
-        const face& f = mesh.faces()[faceI];
-        forAll (f, facePointI)
+        for (const label pointI : mesh.faces()[faceI])
         {
-            const label pointI = mesh.faces()[faceI][facePointI];
-            if (findIndex(pointIs, pointI) == -1)
+            if (isAdded.set(pointI))
             {
-                pointIs.append(pointI);
+                pointIs.push_back(pointI);
             }
         }
     }
-    return pointIs;
+    return labelList(std::move(pointIs));
 }
 
 
@@ -75,6 +77,17 @@ int calculatePointHopsToBoundary
             }
         }
     }
+
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): the patch faces
+    // of a processor-boundary point may all be on the neighbouring
+    // processor. Share the zero hops before propagating.
+    syncTools::syncPointList
+    (
+        mesh,
+        pointHopsToBoundary,
+        maxEqOp<label>(),
+        UNDEF_LABEL               // null value
+    );
 
     // Storage for new hop counts
     labelList newHopCounts(mesh.nPoints(), -1);
@@ -145,6 +158,22 @@ int calculateBoundaryPointNormals
     boolList& isSharpEdgePoint
 )
 {
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): pointNormals is
+    // not reset here, so the face normals are added to the previous
+    // normal. The sum is then summed over processors: every copy of a
+    // shared point would add the previous normal again (serial adds it
+    // once). Keep it on one copy only, so parallel = serial.
+    {
+        const bitSet isMasterPoint(syncTools::getMasterPoints(mesh));
+        forAll(pointNormals, pointI)
+        {
+            if (!isMasterPoint.test(pointI))
+            {
+                pointNormals[pointI] = Zero;
+            }
+        }
+    }
+
     // Storage for number of boundary faces for points
     labelList nFaces(mesh.nPoints(), 0);
 

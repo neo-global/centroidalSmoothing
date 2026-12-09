@@ -79,6 +79,7 @@ snapControls
     */
     dynamicFvMesh dynamicMotionSolverFvMesh;
     solver newSmoothSolver;
+    smoothStage both;   // both (default) | afterSnap | beforeSnap
     // motionSolverLibs ("libsmoothMeshMotionSolver.so");
     newSmoothSolverCoeffs
     {

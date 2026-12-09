@@ -2671,6 +2671,42 @@ void Foam::snappySnapDriver::doSnap
     }
 
 
+    // Smoother (snapControls/solver) without buffer layers: when to run it.
+    //   smoothStage both;       (default) beforeSnap, then afterSnap
+    //   smoothStage afterSnap;  once, after the feature snap iterations
+    //                           (feature edges are detected)
+    //   smoothStage beforeSnap; once, on the castellated mesh (old behaviour;
+    //                           no feature edge points are found, issue 4)
+    bool smoothBeforeSnap = false;
+    bool smoothAfterSnap = false;
+    if
+    (
+        snapDict.found("solver")
+     && meshRefiner_.meshType() != meshRefinement::CASTELLATEDBUFFERLAYER
+    )
+    {
+        const word stage
+        (
+            snapDict.getOrDefault<word>("smoothStage", "both")
+        );
+        if (stage == "beforeSnap" || stage == "both")
+        {
+            smoothBeforeSnap = true;
+        }
+        if (stage == "afterSnap" || stage == "both")
+        {
+            smoothAfterSnap = true;
+        }
+        if (!smoothBeforeSnap && !smoothAfterSnap)
+        {
+            FatalIOErrorInFunction(snapDict)
+                << "smoothStage " << stage << " unknown; valid:"
+                << " beforeSnap afterSnap both" << exit(FatalIOError);
+        }
+        Info<< "Smoother " << snapDict.get<word>("solver")
+            << ": smoothStage " << stage << endl;
+    }
+
 
     // faceZones of type internal
     const labelList internalFaceZones
@@ -3279,8 +3315,26 @@ void Foam::snappySnapDriver::doSnap
         }
         //-RM: placeholder for not buffer case,
         //needs a check to ensure smoothing is optional.
-        else if(snapDict.found("solver"))//(mt != meshRefinement::CASTELLATEDBUFFERLAYER)
+        else if (smoothBeforeSnap)
         {
+            if (debug & meshRefinement::MESH)
+            {
+                // Mesh as handed to the smoother (input of the motion solver)
+                const_cast<Time&>(mesh.time())++;
+                Info<< "Writing mesh before smoothing to time "
+                    << meshRefiner_.timeName() << endl;
+                meshRefiner_.write
+                (
+                    meshRefinement::debugType(debug),
+                    meshRefinement::writeType
+                    (
+                        meshRefinement::writeLevel()
+                      | meshRefinement::WRITEMESH
+                    ),
+                    meshRefiner_.timeName()
+                );
+            }
+
             const pointMesh& pMesh = pointMesh::New(mesh);
             {
                 autoPtr<displacementMotionSolver> motionPtr
@@ -3651,6 +3705,102 @@ void Foam::snappySnapDriver::doSnap
                             << exit(FatalError);
                     }
                 }
+            }
+        }
+
+        // Smoothing of the snapped mesh (smoothStage afterSnap or both).
+        // Boundary points now lie on the surface and on the feature lines,
+        // so the smoother can classify feature edge points (issue 4).
+        // The smoother's displacement goes through scaleMesh: faces that
+        // break the meshQualityControls get their displacement scaled back.
+        if (smoothAfterSnap)
+        {
+            Info<< nl
+                << "Smoothing snapped mesh" << nl
+                << "----------------------" << endl;
+
+            if (debug & meshRefinement::MESH)
+            {
+                const_cast<Time&>(mesh.time())++;
+                Info<< "Writing mesh before smoothing to time "
+                    << meshRefiner_.timeName() << endl;
+                meshRefiner_.write
+                (
+                    meshRefinement::debugType(debug),
+                    meshRefinement::writeType
+                    (
+                        meshRefinement::writeLevel()
+                      | meshRefinement::WRITEMESH
+                    ),
+                    meshRefiner_.timeName()
+                );
+            }
+
+            // The smoother moves the mesh while it iterates: keep the
+            // snapped points, take its result as displacement, restore.
+            const pointField snappedPoints(mesh.points());
+            vectorField smoothDisp;
+            {
+                const pointMesh& pMesh = pointMesh::New(mesh);
+                autoPtr<displacementMotionSolver> motionPtr
+                (
+                    makeMotionSolver(pMesh, snapDict, bufPatchIDs)
+                );
+                smoothDisp = motionPtr->newPoints() - snappedPoints;
+            }
+            mesh.movePoints(snappedPoints);
+            mesh.moving(false);
+
+            motionSmoother& meshMover = meshMoverPtr();
+            const indirectPrimitivePatch& pp = ppPtr();
+            meshMover.correct();
+
+            // Patch points through setDisplacement (fixedValue bcs on the
+            // snapped patches), all other points directly.
+            pointField patchDisp(smoothDisp, pp.meshPoints());
+            meshMover.setDisplacement(patchDisp);
+
+            const bitSet isPatchPoint(mesh.nPoints(), pp.meshPoints());
+            vectorField& dispFld = meshMover.displacement().primitiveFieldRef();
+            forAll(dispFld, pointi)
+            {
+                if (!isPatchPoint.test(pointi))
+                {
+                    dispFld[pointi] = smoothDisp[pointi];
+                }
+            }
+
+            meshOk = scaleMesh
+            (
+                snapParams,
+                nInitErrors,
+                internalBaffles,
+                meshMover
+            );
+            if (!meshOk)
+            {
+                WarningInFunction
+                    << "Smoothing of the snapped mesh did not satisfy the"
+                    << " mesh quality constraints everywhere." << nl << endl;
+            }
+            meshMover.correct();
+            mesh.moving(false);
+
+            if (debug & meshRefinement::MESH)
+            {
+                const_cast<Time&>(mesh.time())++;
+                Info<< "Writing smoothed snapped mesh to time "
+                    << meshRefiner_.timeName() << endl;
+                meshRefiner_.write
+                (
+                    meshRefinement::debugType(debug),
+                    meshRefinement::writeType
+                    (
+                        meshRefinement::writeLevel()
+                      | meshRefinement::WRITEMESH
+                    ),
+                    meshRefiner_.timeName()
+                );
             }
         }
     }
