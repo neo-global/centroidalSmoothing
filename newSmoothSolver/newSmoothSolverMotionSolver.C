@@ -371,13 +371,23 @@ void newSmoothSolverMotionSolver::solve()
     const labelList layerPatchIds = patchIdsFromDict(mesh, coeffDict(), "layerPatches", false);
     const labelList smoothingPatchIds = patchIdsFromDict(mesh, coeffDict(), "smoothingPatches", true);
 
-    const fileName initEdgesFileName(initEdgesFileName_);
-    const fileName targetEdgesFileName(targetEdgesFileName_);
-    const fileName targetSurfacesFileName(targetSurfacesFileName_);
+    // Relative file names (after $VAR / <case> expansion) are relative to
+    // the case root, not to the working directory of the process (issue
+    // #6). globalPath(): in parallel the files stay in the undecomposed
+    // case.
+    auto caseFile = [&mesh](const fileName& name)
+    {
+        fileName f(name);
+        f.expand();
+        return (f.isAbsolute() ? f : mesh.time().globalPath()/f);
+    };
+    const fileName initEdgesFileName(caseFile(initEdgesFileName_));
+    const fileName targetEdgesFileName(caseFile(targetEdgesFileName_));
+    const fileName targetSurfacesFileName(caseFile(targetSurfacesFileName_));
 
-    const string initEdgesFileString(initEdgesFileName_.c_str());
-    const string targetEdgesFileString(targetEdgesFileName_.c_str());
-    const string targetSurfacesFileString(targetSurfacesFileName_.c_str());
+    const string initEdgesFileString(initEdgesFileName.c_str());
+    const string targetEdgesFileString(targetEdgesFileName.c_str());
+    const string targetSurfacesFileString(targetSurfacesFileName.c_str());
 
     // Storage for markers for internal points
     boolList isInternalPoint(mesh.nPoints(), false);
@@ -503,6 +513,13 @@ void newSmoothSolverMotionSolver::solve()
     {
         doBoundarySmoothing = true;
         Info << "Enabled boundary point smoothing" << endl << endl;
+    }
+    else if (smoothingPatchIds.size() > 0)
+    {
+        WarningInFunction
+            << "Boundary point smoothing is disabled: missing one or both of files:" << nl
+            << "    " << targetSurfacesFileString << nl
+            << "    " << initEdgesFileString << nl << endl;
     }
     else
     {
