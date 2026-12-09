@@ -1367,6 +1367,143 @@ int restrictFaceAngleDeterioration
     // list of items to be processed is modified on the run.
     std::stack<label> pointStack;
 
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): performance only,
+    // same frozen points. The walk below is sequential and order dependent
+    // and is unchanged. With nThreads > 1 the angle evaluations it is
+    // expected to need are done beforehand on threads. During the walk:
+    // - mesh points, origPoints and the current angles are not modified,
+    //   and frozen flags only go from false to true, so an evaluation is
+    //   a pure function of its arguments;
+    // - the only order-dependent argument is the position of the centre
+    //   point: origPoints[pointI] or its current position. That choice is
+    //   tracked by an explicit flag (nIsOrig), never by comparing
+    //   coordinates, and a precomputed value is used only when the flag
+    //   equals the one it was computed for; otherwise it is evaluated as
+    //   before.
+    // Compile with -DSMOOTHMESH_VERIFY_FACEANGLE_CACHE to recompute every
+    // precomputed value used and abort on any bitwise difference.
+    const double smallAngle0 = M_PI * minFaceAngleInDegrees / 180.0;
+    const double largeAngle0 = M_PI * maxFaceAngleInDegrees / 180.0;
+    const bool useCache = (smoothMeshThreads::nThreads() > 1);
+
+    boolList hasCache;          // point was precomputed
+    boolList step2Done;         // self-move angles computed
+    List<double> step2Min, step2Max;
+    boolList predIsOrig;        // centre position used for neighbour values
+    labelList neighOffset;      // into the per-neighbour arrays
+    boolList neighDone;
+    List<double> neighMin, neighMax;
+
+    if (useCache)
+    {
+        const labelListList& pointPoints = mesh.pointPoints();
+        mesh.pointEdges();
+        mesh.edges();
+        mesh.edgeFaces();
+        mesh.edgeCells();
+        mesh.C();
+
+        const label nP = mesh.nPoints();
+        hasCache.setSize(nP, false);
+        step2Done.setSize(nP, false);
+        step2Min.setSize(nP, 0.0);
+        step2Max.setSize(nP, 0.0);
+        predIsOrig.setSize(nP, false);
+        neighOffset.setSize(nP + 1, 0);
+
+        DynamicList<label> cachePoints;
+        for (label pointI = 0; pointI < nP; ++pointI)
+        {
+            neighOffset[pointI + 1] = neighOffset[pointI];
+            if
+            (
+                (currentMinAnglesForPoints[pointI] > smallAngle0)
+            and (currentMaxAnglesForPoints[pointI] < largeAngle0)
+            )
+            {
+                continue;
+            }
+            hasCache[pointI] = true;
+            cachePoints.push_back(pointI);
+            neighOffset[pointI + 1] += pointPoints[pointI].size();
+        }
+        const label nSlots = neighOffset[nP];
+        neighDone.setSize(nSlots, false);
+        neighMin.setSize(nSlots, 0.0);
+        neighMax.setSize(nSlots, 0.0);
+
+        smoothMeshThreads::parallelFor
+        (
+            cachePoints.size(),
+            [&](const label i)
+            {
+                const label pointI = cachePoints[i];
+                const vector cCoords = mesh.points()[pointI];
+
+                // Frozen at entry stays frozen: centre at current position
+                bool isOrig = !isFrozenPoint[pointI];
+                const vector oCoords = origPoints[pointI];
+
+                if (isOrig && (oCoords != cCoords))
+                {
+                    double mn, mx;
+                    calcMinMaxFaceAngleForPoint(mesh, cellFaces, pointI, oCoords, -1, oCoords, mn, mx);
+                    step2Min[pointI] = mn;
+                    step2Max[pointI] = mx;
+                    step2Done[pointI] = true;
+
+                    // Predicted self freeze (same tests as the walk)
+                    if
+                    (
+                        ((mn < smallAngle0) and (mn < currentMinAnglesForPoints[pointI]))
+                     or ((mx > largeAngle0) and (mx > currentMaxAnglesForPoints[pointI]))
+                    )
+                    {
+                        isOrig = false;
+                    }
+                }
+                predIsOrig[pointI] = isOrig;
+                const vector nCoords = (isOrig ? oCoords : cCoords);
+
+                forAll(pointPoints[pointI], pointNI)
+                {
+                    const label neighPointI = pointPoints[pointI][pointNI];
+                    const vector neighCoords = origPoints[neighPointI];
+                    // Frozen at entry: never evaluated in the walk
+                    if (isFrozenPoint[neighPointI])
+                        continue;
+                    if (neighCoords == mesh.points()[neighPointI])
+                        continue;
+
+                    const label slot = neighOffset[pointI] + pointNI;
+                    double mn, mx;
+                    calcMinMaxFaceAngleForPoint(mesh, cellFaces, pointI, nCoords, neighPointI, neighCoords, mn, mx);
+                    neighMin[slot] = mn;
+                    neighMax[slot] = mx;
+                    neighDone[slot] = true;
+                }
+            }
+        );
+    }
+
+#ifdef SMOOTHMESH_VERIFY_FACEANGLE_CACHE
+    label nCacheHit = 0, nCacheMiss = 0;
+    #define SMOOTHMESH_CHECK_CACHED(mn, mx, ...)                              \
+    {                                                                         \
+        double vmn, vmx;                                                      \
+        calcMinMaxFaceAngleForPoint(__VA_ARGS__, vmn, vmx);                   \
+        if (std::memcmp(&vmn, &mn, sizeof(double)) != 0                       \
+         || std::memcmp(&vmx, &mx, sizeof(double)) != 0)                      \
+        {                                                                     \
+            FatalError << "Face angle cache mismatch at point " << pointI     \
+                << abort(FatalError);                                         \
+        }                                                                     \
+        ++nCacheHit;                                                          \
+    }
+#else
+    #define SMOOTHMESH_CHECK_CACHED(mn, mx, ...)
+#endif
+
     // Initialize stack with all points. Angle calculation must be
     // made for all points, also boundary points, in order to be able
     // to stop angle deterioration at boundary by neighbour point
@@ -1391,11 +1528,15 @@ int restrictFaceAngleDeterioration
 
         const vector cCoords = mesh.points()[pointI];
         vector nCoords = origPoints[pointI];
+        bool nIsOrig = true;  // LOCAL DEVIATION: tracks nCoords (see above)
 
         // If this point is already frozen, set coordinates to current
         // mesh coordinates
         if (isFrozenPoint[pointI])
+        {
             nCoords = cCoords;
+            nIsOrig = false;
+        }
 
         // 2. Calculate new face angles for this point, if it's not
         // frozen. This point is hypothetically moved to new
@@ -1407,13 +1548,27 @@ int restrictFaceAngleDeterioration
         {
             double newMinFaceAngle;
             double newMaxFaceAngle;
-            calcMinMaxFaceAngleForPoint(mesh, cellFaces, pointI, nCoords, -1, nCoords, newMinFaceAngle, newMaxFaceAngle);
+            // Here nIsOrig is true: same arguments as the precomputed value
+            if (useCache && hasCache[pointI] && step2Done[pointI])
+            {
+                newMinFaceAngle = step2Min[pointI];
+                newMaxFaceAngle = step2Max[pointI];
+                SMOOTHMESH_CHECK_CACHED(newMinFaceAngle, newMaxFaceAngle, mesh, cellFaces, pointI, nCoords, -1, nCoords)
+            }
+            else
+            {
+#ifdef SMOOTHMESH_VERIFY_FACEANGLE_CACHE
+                if (useCache) ++nCacheMiss;
+#endif
+                calcMinMaxFaceAngleForPoint(mesh, cellFaces, pointI, nCoords, -1, nCoords, newMinFaceAngle, newMaxFaceAngle);
+            }
 
             if ((newMinFaceAngle < smallAngle) and
                 (newMinFaceAngle < currentMinAnglesForPoints[pointI]))
             {
                 // Freeze this point (self freeze)
                 nCoords = cCoords;
+                nIsOrig = false;
                 isFrozenPoint[pointI] = true;
                 isTooSmallFaceAnglePoint[pointI] = true;
             }
@@ -1423,6 +1578,7 @@ int restrictFaceAngleDeterioration
             {
                 // Freeze this point (self freeze)
                 nCoords = cCoords;
+                nIsOrig = false;
                 isFrozenPoint[pointI] = true;
                 isTooLargeFaceAnglePoint[pointI] = true;
             }
@@ -1445,7 +1601,24 @@ int restrictFaceAngleDeterioration
 
             double newMinFaceAngle;
             double newMaxFaceAngle;
-            calcMinMaxFaceAngleForPoint(mesh, cellFaces, pointI, nCoords, neighPointI, neighCoords, newMinFaceAngle, newMaxFaceAngle);
+            if
+            (
+                useCache && hasCache[pointI]
+             && (nIsOrig == predIsOrig[pointI])
+             && neighDone[neighOffset[pointI] + pointNI]
+            )
+            {
+                newMinFaceAngle = neighMin[neighOffset[pointI] + pointNI];
+                newMaxFaceAngle = neighMax[neighOffset[pointI] + pointNI];
+                SMOOTHMESH_CHECK_CACHED(newMinFaceAngle, newMaxFaceAngle, mesh, cellFaces, pointI, nCoords, neighPointI, neighCoords)
+            }
+            else
+            {
+#ifdef SMOOTHMESH_VERIFY_FACEANGLE_CACHE
+                if (useCache) ++nCacheMiss;
+#endif
+                calcMinMaxFaceAngleForPoint(mesh, cellFaces, pointI, nCoords, neighPointI, neighCoords, newMinFaceAngle, newMaxFaceAngle);
+            }
 
             if ((newMinFaceAngle < smallAngle) and
                 (newMinFaceAngle < currentMinAnglesForPoints[pointI]))
@@ -1472,6 +1645,12 @@ int restrictFaceAngleDeterioration
             }
         }
     }
+
+#ifdef SMOOTHMESH_VERIFY_FACEANGLE_CACHE
+    Pout<< "Face angle cache: verified hits " << nCacheHit
+        << " misses " << nCacheMiss << endl;
+#endif
+    #undef SMOOTHMESH_CHECK_CACHED
 
     return 0;
 }
