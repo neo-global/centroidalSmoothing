@@ -25,24 +25,26 @@ labelList getPatchPointIndices
     const label patchI
 )
 {
-    labelList pointIs;
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): bitSet for the
+    // "already added" test and no one-by-one List::append (was quadratic
+    // in the patch size). Same points, same order.
+    DynamicList<label> pointIs;
+    bitSet isAdded(mesh.nPoints());
 
     const label startI = mesh.boundary()[patchI].start();
     const label endI = startI + mesh.boundary()[patchI].Cf().size();
 
     for (label faceI = startI; faceI < endI; faceI++)
     {
-        const face& f = mesh.faces()[faceI];
-        forAll (f, facePointI)
+        for (const label pointI : mesh.faces()[faceI])
         {
-            const label pointI = mesh.faces()[faceI][facePointI];
-            if (findIndex(pointIs, pointI) == -1)
+            if (isAdded.set(pointI))
             {
-                pointIs.append(pointI);
+                pointIs.push_back(pointI);
             }
         }
     }
-    return pointIs;
+    return labelList(std::move(pointIs));
 }
 
 

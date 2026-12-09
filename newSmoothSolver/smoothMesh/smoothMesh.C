@@ -202,24 +202,31 @@ int generatePointNeighPoints
     labelListList& pointNeighPoints
 )
 {
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): performance only,
+    // results unchanged.
+    // Stored cellPoints addressing instead of the per-cell on-the-fly
+    // version, hash set for the "already added" test, and no
+    // one-by-one List::append. The neighbour order may differ; it is
+    // only used for membership tests.
+    const labelListList& cellPoints = mesh.cellPoints();
+    const labelListList& pointCells = mesh.pointCells();
+    labelHashSet added;
+    DynamicList<label> neigh;
     forAll (mesh.points(), pointI)
     {
-        forAll (mesh.pointCells(pointI), pointCellI)
+        added.clear();
+        neigh.clear();
+        for (const label cellI : pointCells[pointI])
         {
-            const label cellI = mesh.pointCells(pointI)[pointCellI];
-            forAll (mesh.cellPoints(cellI), pointCPI)
+            for (const label pointPointI : cellPoints[cellI])
             {
-                const label pointPointI = mesh.cellPoints(cellI)[pointCPI];
-                if (pointI == pointPointI)
-                    continue;
-
-                // Add if not already added
-                if (findIndex(pointNeighPoints[pointI], pointPointI) == -1)
+                if (pointI != pointPointI && added.insert(pointPointI))
                 {
-                    pointNeighPoints[pointI].append(pointPointI);
+                    neigh.push_back(pointPointI);
                 }
             }
         }
+        pointNeighPoints[pointI] = neigh;
     }
 
     return 0;
@@ -772,7 +779,7 @@ int getNeighbourPoints
 )
 {
     int i = 0;
-    const face facePoints = mesh.faces()[faceI];
+    const face& facePoints = mesh.faces()[faceI];  // LOCAL DEVIATION: reference, not a copy (performance only)
     const label nPoints = facePoints.size();
 
     forAll(facePoints, pointI)
@@ -1107,7 +1114,11 @@ int calcMinMaxFaceAngleForEdge
 )
 {
     // Find all faces of this edge
-    const labelList edgeFaces = mesh.edgeFaces(edgeI);
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): stored edgeFaces
+    // and edgeCells addressing by reference instead of building and
+    // copying them per edge (performance only; min/max below do not
+    // depend on the order).
+    const labelList& edgeFaces = mesh.edgeFaces()[edgeI];
     const label nFaces = edgeFaces.size();
 
     const edge e = mesh.edges()[edgeI];
@@ -1165,7 +1176,7 @@ int calcMinMaxFaceAngleForEdge
     // exactly two faces for each cell, connected at the
     // edge. Search face indices for the face pairs.
 
-    const labelList edgeCells = mesh.edgeCells(edgeI);
+    const labelList& edgeCells = mesh.edgeCells()[edgeI];
     const int nCells = edgeCells.size();
     labelList f0Is(nCells, UNDEF_LABEL);  // index of first face of the cell
     labelList f1Is(nCells, UNDEF_LABEL);  // index of second face of the cell
