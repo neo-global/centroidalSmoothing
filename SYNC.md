@@ -15,7 +15,7 @@ Built and tested against OpenFOAM.com **v2606**. Upstream builds unmodified on v
 | Upstream file | Here | State |
 |---|---|---|
 | `src/smoothMesh.C` | `newSmoothSolver/smoothMesh/smoothMesh.C` | **verbatim** |
-| `src/boundaryPointSmoothing.C` | `newSmoothSolver/smoothMesh/boundaryPointSmoothing.C` | **verbatim** |
+| `src/boundaryPointSmoothing.C` | `newSmoothSolver/smoothMesh/boundaryPointSmoothing.C` | verbatim + 1 guard (see deviations) |
 | `src/orthogonalBoundaryBlending.C` | `newSmoothSolver/smoothMesh/orthogonalBoundaryBlending.C` | **verbatim** |
 | `src/smoothMeshCommon.H` | `newSmoothSolver/smoothMesh/smoothMeshCommon.H` | **verbatim** |
 | `main()` in `src/smoothMesh.C` | `newSmoothSolverMotionSolver::solve()` + `readCoeffs()` | adapter mirror |
@@ -31,7 +31,7 @@ from upstream `src/`, then port the diff of upstream `main()` into `solve()`/`re
 
 | Where | Deviation | Reason |
 |---|---|---|
-| core files | none | |
+| `boundaryPointSmoothing.C` `projectBoundaryPointsToEdgesAndSurfaces` | a feature edge point with no projections (all its surface neighbours are feature edge or corner points) is kept in place and frozen; the number is reported | upstream divides 0/0 there (SIGFPE). Hit on the snapped reactor mesh (smoothStage afterSnap, and standalone smoothMesh 7d0fba7 on the stock-snapped mesh). To report upstream; re-apply after a sync until fixed there |
 | `solve()` vs `main()` | options read from `newSmoothSolverCoeffs` instead of argList | motion solver API |
 | `solve()` vs `main()` | no mesh/field writing, no `runTime++`; final points returned as `pointDisplacement` | snappy owns time and writing; the result must go through `curPoints()` so snappy's quality checks see it |
 | `solve()` vs `main()` | debug point fields (`isFeatureEdgePoint`, `isFrozenPoint`, ...) written only with `DebugSwitches { newSmoothSolver 1; }` at the last iteration | upstream writes them with every mesh write |
@@ -59,6 +59,16 @@ defaults; **the adapter keeps its pre-port defaults** for them (local deviation,
 | (files) | `initEdgesFile`, `targetEdgesFile`, `targetSurfacesFile` | `constant/geometry/*.obj` | unchanged |
 
 Adapter placeholders with no effect: `intValue`, `userScalar`, `userWord`, `stringList`.
+
+## When snappy calls the smoother (`snapControls/smoothStage`)
+
+| `smoothStage` | Call | Feature edge points |
+|---|---|---|
+| `afterSnap` | once, after the feature-snap morph iterations; the smoother's displacement goes through snappy's `scaleMesh`, which scales it back where `meshQualityControls` fail | detected (cylinder: 112) |
+| `beforeSnap` | once, on the castellated mesh, before the morph iterations (behaviour before this option existed) | 0: castellated points are not on the feature lines (issue 4) |
+| `both` (default) | both of the above: best or equal quality on cylinder and reactor (results/stage3_summary.md), ~1.5x smoother time | 0, then detected |
+
+Not used with buffer layers (`CASTELLATEDBUFFERLAYER`), which keep their own call.
 
 ## Deferred (current scope: castellation + snap, no layers)
 
