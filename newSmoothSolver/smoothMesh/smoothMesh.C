@@ -16,6 +16,7 @@ Description
 #include "syncTools.H"
 #include "meshTools.H"
 #include <bits/stdc++.h> // For std::stack
+#include "smoothMeshThreads.H"  // LOCAL DEVIATION (centroidalSmoothing)
 #include "vectorList.H"
 #include "stringListOps.H"  // For stringListOps::findMatching()
 #include "ListOps.H"
@@ -1150,8 +1151,13 @@ int calcMinMaxFaceAngleForEdge
     // where points are projected to, prior to angle calculation.
 
     // Calculate the projected face center vectors
-    vectorList pVecs(nFaces, UNDEF_VECTOR);  // projected coordinates
-    labelList faceIs(nFaces, UNDEF_LABEL);  // face indices of edge faces
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): reused
+    // per-thread buffers instead of five new lists per call (performance
+    // only; every used slot is written before it is read).
+    thread_local DynamicList<vector> pVecs;  // projected coordinates
+    thread_local DynamicList<label> faceIs;  // face indices of edge faces
+    pVecs.resize(nFaces);
+    faceIs.resize(nFaces);
 
     forAll(edgeFaces, edgeFaceI)
     {
@@ -1184,9 +1190,12 @@ int calcMinMaxFaceAngleForEdge
 
     const labelList& edgeCells = mesh.edgeCells()[edgeI];
     const int nCells = edgeCells.size();
-    labelList f0Is(nCells, UNDEF_LABEL);  // index of first face of the cell
-    labelList f1Is(nCells, UNDEF_LABEL);  // index of second face of the cell
-    vectorList cVecs(nCells, UNDEF_VECTOR);  // projected cell center coordinates
+    thread_local DynamicList<label> f0Is;  // index of first face of the cell
+    thread_local DynamicList<label> f1Is;  // index of second face of the cell
+    thread_local DynamicList<vector> cVecs;  // projected cell center coordinates
+    f0Is.resize(nCells);
+    f1Is.resize(nCells);
+    cVecs.resize(nCells);
 
     // Calculate, project and save projected cell center coordinates
     forAll(edgeCells, i)
@@ -1240,20 +1249,37 @@ int calcCurrentMinMaxFaceAnglesForEdges
     // The point-average face centre of each face is computed once here
     // (same summation as calcFaceCenter, so the same values) instead of
     // once per edge of the face.
-    pointField faceAverages(mesh.nFaces());
-    forAll(faceAverages, faceI)
-    {
-        faceAverages[faceI] = calcFaceCenter(mesh, faceI, -1, vector::zero, -1, vector::zero);
-    }
+    // Both loops below run on smoothMeshThreads (nThreads coefficient):
+    // every iteration writes only its own slot, so the values do not
+    // depend on the number of threads. The demand-driven addressing used
+    // inside is built here first, outside the threads.
+    mesh.edges();
+    mesh.edgeFaces();
+    mesh.edgeCells();
+    mesh.C();
 
-    forAll(mesh.edges(), edgeI)
-    {
-        double minAngle;
-        double maxAngle;
-        calcMinMaxFaceAngleForCurrentMeshEdge(mesh, cellFaces, edgeI, minAngle, maxAngle, &faceAverages);
-        minFaceAnglesForEdges[edgeI] = minAngle;
-        maxFaceAnglesForEdges[edgeI] = maxAngle;
-    }
+    pointField faceAverages(mesh.nFaces());
+    smoothMeshThreads::parallelFor
+    (
+        mesh.nFaces(),
+        [&](const label faceI)
+        {
+            faceAverages[faceI] = calcFaceCenter(mesh, faceI, -1, vector::zero, -1, vector::zero);
+        }
+    );
+
+    smoothMeshThreads::parallelFor
+    (
+        mesh.nEdges(),
+        [&](const label edgeI)
+        {
+            double minAngle;
+            double maxAngle;
+            calcMinMaxFaceAngleForCurrentMeshEdge(mesh, cellFaces, edgeI, minAngle, maxAngle, &faceAverages);
+            minFaceAnglesForEdges[edgeI] = minAngle;
+            maxFaceAnglesForEdges[edgeI] = maxAngle;
+        }
+    );
 
     return 0;
 }

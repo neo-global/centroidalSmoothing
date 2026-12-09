@@ -267,6 +267,11 @@ void newSmoothSolverMotionSolver::readCoeffs
     faceAngleConstraint_ =
         dict.lookupOrDefault<bool>("faceAngleConstraint", true);
 
+    // Threads per process for the smoothing core (centroidalSmoothing
+    // only; results do not depend on it)
+    smoothMeshThreads::nThreads() =
+        max(1, dict.lookupOrDefault<label>("nThreads", 1));
+
     layerMaxBlendingFraction_ =
         dict.lookupOrDefault<scalar>
         (
@@ -329,6 +334,7 @@ void newSmoothSolverMotionSolver::readCoeffs
         << "    maxAngle = " << maxAngle_ << nl
         << "    edgeAngleConstraint = " << edgeAngleConstraint_ << nl
         << "    faceAngleConstraint = " << faceAngleConstraint_ << nl
+        << "    nThreads = " << smoothMeshThreads::nThreads() << nl
         << "    layerEdgeLength = " << layerEdgeLength_ << nl
         << "    minLayers = " << minLayers_ << nl
         << "    maxLayers = " << maxLayers_ << nl
