@@ -3281,6 +3281,24 @@ void Foam::snappySnapDriver::doSnap
         //needs a check to ensure smoothing is optional.
         else if(snapDict.found("solver"))//(mt != meshRefinement::CASTELLATEDBUFFERLAYER)
         {
+            if (debug & meshRefinement::MESH)
+            {
+                // Mesh as handed to the smoother (input of the motion solver)
+                const_cast<Time&>(mesh.time())++;
+                Info<< "Writing mesh before smoothing to time "
+                    << meshRefiner_.timeName() << endl;
+                meshRefiner_.write
+                (
+                    meshRefinement::debugType(debug),
+                    meshRefinement::writeType
+                    (
+                        meshRefinement::writeLevel()
+                      | meshRefinement::WRITEMESH
+                    ),
+                    meshRefiner_.timeName()
+                );
+            }
+
             const pointMesh& pMesh = pointMesh::New(mesh);
             {
                 autoPtr<displacementMotionSolver> motionPtr
