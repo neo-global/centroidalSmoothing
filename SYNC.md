@@ -14,9 +14,9 @@ Built and tested against OpenFOAM.com **v2606**. Upstream builds unmodified on v
 
 | Upstream file | Here | State |
 |---|---|---|
-| `src/smoothMesh.C` | `newSmoothSolver/smoothMesh/smoothMesh.C` | **verbatim** |
-| `src/boundaryPointSmoothing.C` | `newSmoothSolver/smoothMesh/boundaryPointSmoothing.C` | verbatim + 1 guard (see deviations) |
-| `src/orthogonalBoundaryBlending.C` | `newSmoothSolver/smoothMesh/orthogonalBoundaryBlending.C` | **verbatim** |
+| `src/smoothMesh.C` | `newSmoothSolver/smoothMesh/smoothMesh.C` | verbatim + parallel sync fixes (see deviations) |
+| `src/boundaryPointSmoothing.C` | `newSmoothSolver/smoothMesh/boundaryPointSmoothing.C` | verbatim + 0/0 guard + parallel sync fixes (see deviations) |
+| `src/orthogonalBoundaryBlending.C` | `newSmoothSolver/smoothMesh/orthogonalBoundaryBlending.C` | verbatim + parallel sync fixes (see deviations) |
 | `src/smoothMeshCommon.H` | `newSmoothSolver/smoothMesh/smoothMeshCommon.H` | **verbatim** |
 | `main()` in `src/smoothMesh.C` | `newSmoothSolverMotionSolver::solve()` + `readCoeffs()` | adapter mirror |
 
@@ -24,7 +24,8 @@ Built and tested against OpenFOAM.com **v2606**. Upstream builds unmodified on v
 `#define main smoothMeshStandaloneMain` / `#include "smoothMesh.C"` / `#undef main`:
 all upstream free functions are compiled into the motion-solver library as-is, and
 upstream `main()` becomes an unused function. **To sync**: copy the four files above
-from upstream `src/`, then port the diff of upstream `main()` into `solve()`/`readCoeffs()`
+from upstream `src/`, re-apply the core deviations below (each is marked `LOCAL DEVIATION` in the
+source) unless upstream fixed them, then port the diff of upstream `main()` into `solve()`/`readCoeffs()`
 (`git diff <old>..<new> -- src/smoothMesh.C`, the hunks after `int main(`).
 
 ## Local deviations from upstream
@@ -32,6 +33,11 @@ from upstream `src/`, then port the diff of upstream `main()` into `solve()`/`re
 | Where | Deviation | Reason |
 |---|---|---|
 | `boundaryPointSmoothing.C` `projectBoundaryPointsToEdgesAndSurfaces` | a feature edge point with no projections (all its surface neighbours are feature edge or corner points) is kept in place and frozen; the number is reported | upstream divides 0/0 there (SIGFPE). Hit on the snapped reactor mesh (smoothStage afterSnap, and standalone smoothMesh 7d0fba7 on the stock-snapped mesh). To report upstream; re-apply after a sync until fixed there |
+| `smoothMesh.C` `findInternalMeshPoints` | `isInternalPoint` synced (`andEqOp`); internal points counted once | a processor-boundary point whose boundary faces are all on the neighbouring processor was internal on one side and boundary on the other: the copies were smoothed differently, and `propagateInnerNeighInfo` aborted ("N is not boundary point") on snappy's own decomposition (parallel snappyHexMeshMod failed for every smoothStage; same abort with standalone smoothMesh 7d0fba7 on that decomposition) |
+| `boundaryPointSmoothing.C` `classifyBoundaryPoints` | a point is classified by the lowest-index non-processor patch it touches on any processor (`minEqOp`), not by the first local patch including processor patches; `isConnectedToInternalPoint`, `isCornerPoint`, `isFeatureEdgePoint` synced (`orEqOp`); counts per shared point once | serial order is by patch index, so serial results are unchanged; before, the classification depended on the decomposition and `smoothingPatches ".*"` also matched `procBoundary*`; standalone counted 92 feature edge points in parallel vs 80 in serial |
+| `orthogonalBoundaryBlending.C` `calculatePointHopsToBoundary` | zero hops synced before the propagation | same processor-boundary case |
+| `smoothMesh.C` `findClosestPoints` | missing 1st/2nd closest boundary neighbour tolerated locally, checked after the processor sync | with the synced classification a boundary point may have its closest boundary neighbours only on the neighbouring processor (upstream already allows this for the 3rd) |
+| `orthogonalBoundaryBlending.C` `calculateBoundaryPointNormals` | previous normal kept on one copy of each shared point (others zeroed) before the face normals are added and summed over processors | `pointNormals` is not reset, so the previous normal is added once in serial but once per processor in parallel: shared-point normals and the surface projection differed from serial from the 2nd iteration on (likely the cause of upstream issue #2, serial/parallel difference) |
 | `solve()` vs `main()` | options read from `newSmoothSolverCoeffs` instead of argList | motion solver API |
 | `solve()` vs `main()` | no mesh/field writing, no `runTime++`; final points returned as `pointDisplacement` | snappy owns time and writing; the result must go through `curPoints()` so snappy's quality checks see it |
 | `solve()` vs `main()` | debug point fields (`isFeatureEdgePoint`, `isFrozenPoint`, ...) written only with `DebugSwitches { newSmoothSolver 1; }` at the last iteration | upstream writes them with every mesh write |
@@ -79,5 +85,12 @@ Only matter for boundary layers (kept compiled and mapped, not validated):
 
 Other deferred features: `writeInterval`/intermediate writes; restart from saved
 `isCornerPoint`/`isFeatureEdgePoint` point fields (read if present in the current time,
-untested inside snappy); `targetEdges.obj` workflow (see toDo.txt item 5); parallel
-validation (stage 4).
+untested inside snappy); `targetEdges.obj` workflow (see toDo.txt item 5).
+
+## Parallel
+
+Validated on 6 processors (snappy's own decomposition), cylinder: parallel = serial within
+rounding for the core (standalone, same input mesh: max 6.8e-7 vs 6.9 displacement; all copies of
+shared points identical); integrated snappyHexMeshMod: same quality as serial for every
+`smoothStage`, coupled points match, differences at the level of stock snappy's own serial/parallel
+difference. The frozen-point counts in the iteration log still count shared points once per processor.

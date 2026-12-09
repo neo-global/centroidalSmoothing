@@ -79,10 +79,19 @@ int findInternalMeshPoints
         }
     }
 
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): a point on a
+    // processor patch may touch boundary faces only on the neighbouring
+    // processor. It is a boundary point there, so it must be one here
+    // too (upstream leaves it internal on this side: the copies of the
+    // point are then smoothed differently).
+    syncTools::syncPointList(mesh, isInternalPoint, andEqOp<bool>(), true);
+
+    // Count each shared point once
+    const bitSet isMasterPoint(syncTools::getMasterPoints(mesh));
     label nPoints = 0;
     forAll(isInternalPoint, pointI)
     {
-        if (isInternalPoint[pointI])
+        if (isInternalPoint[pointI] && isMasterPoint.test(pointI))
             ++nPoints;
     }
 
@@ -351,15 +360,12 @@ int findClosestPoints
         const label cLabel2 = findAppropriateClosestPointLabel(pointPoints, sLabels, pointI, isInternalPoint, 1);
         const label cLabel3 = findAppropriateClosestPointLabel(pointPoints, sLabels, pointI, isInternalPoint, 2);
 
-        if (cLabel1 == UNDEF_LABEL)
-        {
-            FatalError << "Failed to find cLabel1 for pointI " << pointI << " at " << cCoords << endl << abort(FatalError);
-        }
-
-        if (cLabel2 == UNDEF_LABEL)
-        {
-            FatalError << "Failed to find cLabel2 for pointI " << pointI << " at " << cCoords << endl << abort(FatalError);
-        }
+        // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): near a
+        // processor boundary the closest boundary neighbours of a boundary
+        // point may all be on the neighbouring processor, so cLabel1 and
+        // cLabel2 may be undefined locally (as cLabel3 already may be
+        // upstream). They are filled in by the sync below; the check that
+        // they exist is done after it.
 
         // cLabel3 may be undefined for processor interface cells at boundary
         //if (cLabel3 == UNDEF_LABEL)
@@ -368,8 +374,18 @@ int findClosestPoints
         //}
 
         // Save local values
-        closestPoints1[pointI] = mesh.points()[pointPoints[cLabel1]] - cCoords;
-        closestPoints2[pointI] = mesh.points()[pointPoints[cLabel2]] - cCoords;
+        closestPoints1[pointI] =
+        (
+            cLabel1 == UNDEF_LABEL
+          ? UNDEF_VECTOR
+          : vector(mesh.points()[pointPoints[cLabel1]] - cCoords)
+        );
+        closestPoints2[pointI] =
+        (
+            cLabel2 == UNDEF_LABEL
+          ? UNDEF_VECTOR
+          : vector(mesh.points()[pointPoints[cLabel2]] - cCoords)
+        );
         if (cLabel3 == UNDEF_LABEL)
         {
             closestPoints3[pointI] = UNDEF_VECTOR;
@@ -380,7 +396,11 @@ int findClosestPoints
         }
 
         // Check if closest two points share a cell
-        if (findIndex(pointNeighPoints[pointPoints[cLabel1]], pointPoints[cLabel2]) >= 0)
+        if
+        (
+            cLabel1 != UNDEF_LABEL && cLabel2 != UNDEF_LABEL
+         && findIndex(pointNeighPoints[pointPoints[cLabel1]], pointPoints[cLabel2]) >= 0
+        )
             hasCommonCell[pointI] = true;
         else
             hasCommonCell[pointI] = false;
@@ -476,6 +496,19 @@ int findClosestPoints
          orEqOp<bool>(),
          false                      // null value
     );
+
+    // Closest points 1 and 2 must exist after the sync
+    forAll (mesh.points(), pointI)
+    {
+        if (closestPoints1[pointI] == UNDEF_VECTOR)
+        {
+            FatalError << "Failed to find cLabel1 for pointI " << pointI << " at " << mesh.points()[pointI] << endl << abort(FatalError);
+        }
+        if (closestPoints2[pointI] == UNDEF_VECTOR)
+        {
+            FatalError << "Failed to find cLabel2 for pointI " << pointI << " at " << mesh.points()[pointI] << endl << abort(FatalError);
+        }
+    }
 
     return 0;
 }

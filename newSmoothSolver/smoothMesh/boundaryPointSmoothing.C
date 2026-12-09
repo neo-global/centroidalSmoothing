@@ -368,131 +368,146 @@ int classifyBoundaryPoints
     label nSmoothingSurfacePoints = 0;
     label nFrozenSurfacePoints = 0;
 
-    boolList isVisitedPoint(mesh.nPoints(), false);
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): upstream
+    // classifies each point by the first patch that visits it on this
+    // processor, processor patches included, and does not sync the
+    // result. A point on a processor boundary could then get different
+    // classifications on the two sides (and processor patches matched
+    // smoothingPatches ".*"). Here a point is classified by the lowest
+    // index non-processor patch it touches on any processor (= the first
+    // patch that visits it in serial), and the flags are synced.
 
+    labelList firstPatch(mesh.nPoints(), labelMax);
     forAll (mesh.boundary(), patchI)
     {
         const polyPatch& pp = mesh.boundaryMesh()[patchI];
+        const bool isProcPatch = isA<processorPolyPatch>(pp);
 
         const label startI = mesh.boundary()[patchI].start();
         const label endI = startI + mesh.boundary()[patchI].Cf().size();
 
         for (label faceI = startI; faceI < endI; faceI++)
         {
-            const face& f = mesh.faces()[faceI];
-            forAll (f, facePointI)
+            for (const label pointI : mesh.faces()[faceI])
             {
-                const label pointI = mesh.faces()[faceI][facePointI];
-
-                // Process each point only once
-                if (isVisitedPoint[pointI])
-                    continue;
-                isVisitedPoint[pointI] = true;
-
-                // Processor patch
-                if (isA<processorPolyPatch>(pp))
+                if (isProcPatch)
                 {
                     isProcessorPoint[pointI] = true;
                 }
-
-                // Skip rest of classifications if this is not a boundary point
-                if (isInternalPoint[pointI])
+                else if (patchI < firstPatch[pointI])
                 {
-                    continue;
-                }
-
-                // Check if boundary point has connections to internal mesh point
-                forAll (mesh.pointPoints()[pointI], pointPointI)
-                {
-                    const label i = mesh.pointPoints()[pointI][pointPointI];
-                    if (isInternalPoint[i])
-                    {
-                        isConnectedToInternalPoint[pointI] = true;
-                    }
-                }
-
-                // Classification of boundary smoothing points is done
-                // only if edge mesh is available
-                if ((initEdges.points().size() > 0) and (targetEdges.points().size() > 0))
-                {
-                    const point pt = mesh.points()[pointI];
-
-                    // Get corner and feature edge classifications
-                    // from files if data is available
-                    if (foundClassificationDataInFiles)
-                    {
-                        isCornerPoint[pointI] = (isCornerPointIO[pointI] == 1 ? true : false);
-                        isFeatureEdgePoint[pointI] = (isFeatureEdgePointIO[pointI] == 1 ? true : false);
-                    }
-
-                    // Otherwise deduce the corner and feature edge
-                    // classifications from edge meshes
-                    else
-                    {
-                        point projPoint;
-                        label dummy, dummy2, dummy3;
-                        label closestEdgePointI = UNDEF_LABEL;
-                        findClosestEdgeInfo(pt, initEdges, labelList(), -1, labelList(), distanceTolerance, projPoint, dummy, dummy2, closestEdgePointI, dummy3);
-
-                        // Corner points
-                        const point closestEdgePt = initEdges.points()[closestEdgePointI];
-                        const bool isAnEdgePoint =
-                            (mag(pt - closestEdgePt) < distanceTolerance);
-                        if ((isAnEdgePoint) and
-                            (initEdges.pointEdges()[closestEdgePointI].size() != 2))
-                        {
-                            isCornerPoint[pointI] = true;
-                        }
-
-                        // Feature edges
-                        else if (mag(pt - projPoint) < distanceTolerance)
-                        {
-                            isFeatureEdgePoint[pointI] = true;
-                        }
-                    }
-
-                    if (isCornerPoint[pointI])
-                    {
-                        // Find and save the target coordinate if this is a corner
-                        const label closestCornerPointI = findClosestEdgeMeshCornerPointIndex(pt, targetEdges);
-                        cornerPoints[pointI] = targetEdges.points()[closestCornerPointI];
-
-                        nCornerPoints++;
-                    }
-
-                    if (isFeatureEdgePoint[pointI])
-                    {
-                        nFeatureEdgePoints++;
-                    }
-                }
-
-                // Layer treatment surface point
-                const bool testIsLayerSurfacePoint = (findIndex(layerPatchIds, patchI) >= 0);
-                if (testIsLayerSurfacePoint)
-                {
-                    isLayerSurfacePoint[pointI] = true;
-                    nLayerSurfacePoints++;
-                }
-
-                // Smoothing surface points
-                const bool testIsSmoothingSurfacePoint = (findIndex(smoothingPatchIds, patchI) >= 0);
-
-                if ((doBoundarySmoothing) and (testIsSmoothingSurfacePoint))
-                {
-                    isSmoothingSurfacePoint[pointI] = true;
-                    nSmoothingSurfacePoints++;
-                    continue;
-                }
-
-                // Frozen boundary points are all the non-smoothed points
-                else
-                {
-                    isFrozenSurfacePoint[pointI] = true;
-                    nFrozenSurfacePoints++;
-                    continue;
+                    firstPatch[pointI] = patchI;
                 }
             }
         }
+    }
+    syncTools::syncPointList(mesh, firstPatch, minEqOp<label>(), labelMax);
+
+    forAll (mesh.points(), pointI)
+    {
+        // Skip rest of classifications if this is not a boundary point
+        if (isInternalPoint[pointI] || firstPatch[pointI] == labelMax)
+        {
+            continue;
+        }
+        const label patchI = firstPatch[pointI];
+
+        // Check if boundary point has connections to internal mesh point
+        forAll (mesh.pointPoints()[pointI], pointPointI)
+        {
+            const label i = mesh.pointPoints()[pointI][pointPointI];
+            if (isInternalPoint[i])
+            {
+                isConnectedToInternalPoint[pointI] = true;
+            }
+        }
+
+        // Classification of boundary smoothing points is done
+        // only if edge mesh is available
+        if ((initEdges.points().size() > 0) and (targetEdges.points().size() > 0))
+        {
+            const point pt = mesh.points()[pointI];
+
+            // Get corner and feature edge classifications
+            // from files if data is available
+            if (foundClassificationDataInFiles)
+            {
+                isCornerPoint[pointI] = (isCornerPointIO[pointI] == 1 ? true : false);
+                isFeatureEdgePoint[pointI] = (isFeatureEdgePointIO[pointI] == 1 ? true : false);
+            }
+
+            // Otherwise deduce the corner and feature edge
+            // classifications from edge meshes
+            else
+            {
+                point projPoint;
+                label dummy, dummy2, dummy3;
+                label closestEdgePointI = UNDEF_LABEL;
+                findClosestEdgeInfo(pt, initEdges, labelList(), -1, labelList(), distanceTolerance, projPoint, dummy, dummy2, closestEdgePointI, dummy3);
+
+                // Corner points
+                const point closestEdgePt = initEdges.points()[closestEdgePointI];
+                const bool isAnEdgePoint =
+                    (mag(pt - closestEdgePt) < distanceTolerance);
+                if ((isAnEdgePoint) and
+                    (initEdges.pointEdges()[closestEdgePointI].size() != 2))
+                {
+                    isCornerPoint[pointI] = true;
+                }
+
+                // Feature edges
+                else if (mag(pt - projPoint) < distanceTolerance)
+                {
+                    isFeatureEdgePoint[pointI] = true;
+                }
+            }
+
+            if (isCornerPoint[pointI])
+            {
+                // Find and save the target coordinate if this is a corner
+                const label closestCornerPointI = findClosestEdgeMeshCornerPointIndex(pt, targetEdges);
+                cornerPoints[pointI] = targetEdges.points()[closestCornerPointI];
+            }
+        }
+
+        // Layer treatment surface point
+        if (findIndex(layerPatchIds, patchI) >= 0)
+        {
+            isLayerSurfacePoint[pointI] = true;
+        }
+
+        // Smoothing surface points
+        const bool testIsSmoothingSurfacePoint = (findIndex(smoothingPatchIds, patchI) >= 0);
+
+        if ((doBoundarySmoothing) and (testIsSmoothingSurfacePoint))
+        {
+            isSmoothingSurfacePoint[pointI] = true;
+        }
+
+        // Frozen boundary points are all the non-smoothed points
+        else
+        {
+            isFrozenSurfacePoint[pointI] = true;
+        }
+    }
+
+    // isConnectedToInternalPoint depends on the local neighbours; the
+    // other flags are the same on all processors (same patch, same
+    // coordinates), synced for safety
+    syncTools::syncPointList(mesh, isConnectedToInternalPoint, orEqOp<bool>(), false);
+    syncTools::syncPointList(mesh, isCornerPoint, orEqOp<bool>(), false);
+    syncTools::syncPointList(mesh, isFeatureEdgePoint, orEqOp<bool>(), false);
+
+    // Count each shared point once
+    const bitSet isMasterPoint(syncTools::getMasterPoints(mesh));
+    forAll (mesh.points(), pointI)
+    {
+        if (!isMasterPoint.test(pointI)) continue;
+        if (isCornerPoint[pointI]) nCornerPoints++;
+        if (isFeatureEdgePoint[pointI]) nFeatureEdgePoints++;
+        if (isLayerSurfacePoint[pointI]) nLayerSurfacePoints++;
+        if (isSmoothingSurfacePoint[pointI]) nSmoothingSurfacePoints++;
+        if (isFrozenSurfacePoint[pointI]) nFrozenSurfacePoints++;
     }
 
     // Summarize
