@@ -815,6 +815,30 @@ int getNeighbourPoints
 // largest edge-edge angles for edges from given point to neighbor
 // points
 
+// LOCAL DEVIATION (centroidalSmoothing): angle part of restrictEdgeAngle
+// split out so that the threaded path in restrictEdgeAngleDeterioration
+// uses the same code.
+double edgeCenterEdgeAngleDeg
+(
+    const pointField& newPoints,
+    const point faceCenter,
+    const label pointI,
+    const label neighPI1,
+    const label neighPI2
+)
+{
+    const point p0 = newPoints[pointI];
+    const vector v1t = newPoints[neighPI1] - p0;
+    const vector v1 = v1t / mag(v1t);
+    const vector v2t = newPoints[neighPI2] - p0;
+    const vector v2 = v2t / mag(v2t);
+    const vector vCt = faceCenter - p0;
+    const vector vC = vCt / mag(vCt);
+
+    const double angleRad = calcEdgeCenterEdgeAngle(v1, vC, v2);
+    return 180.0 * angleRad / M_PI;
+}
+
 int restrictEdgeAngle
 (
     const fvMesh& mesh,
@@ -830,16 +854,8 @@ int restrictEdgeAngle
     const double maxEdgeAngleInDegrees
 )
 {
-    const point p0 = newPoints[pointI];
-    const vector v1t = newPoints[neighPI1] - p0;
-    const vector v1 = v1t / mag(v1t);
-    const vector v2t = newPoints[neighPI2] - p0;
-    const vector v2 = v2t / mag(v2t);
-    const vector vCt = faceCenter - p0;
-    const vector vC = vCt / mag(vCt);
-
-    const double angleRad = calcEdgeCenterEdgeAngle(v1, vC, v2);
-    const double angleDeg = 180.0 * angleRad / M_PI;
+    const double angleDeg =
+        edgeCenterEdgeAngleDeg(newPoints, faceCenter, pointI, neighPI1, neighPI2);
 
     // Freeze points if angle is not between allowed range
     if (angleDeg < minEdgeAngleInDegrees)
@@ -886,6 +902,82 @@ int restrictEdgeAngleDeterioration
     // New frozen point storage
     boolList newFrozenPoint = boolList(isFrozenPoint.size(), false);
 
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): performance only.
+    // With nThreads > 1 the angle test of every (point, face) pair is done
+    // on threads (it reads only newPoints and the current mesh), and the
+    // flags are then set on one thread in the original order, exactly as
+    // restrictEdgeAngle does. Flags are only ever set to true.
+    if (smoothMeshThreads::nThreads() > 1)
+    {
+        const labelListList& pointFaces = mesh.pointFaces();
+        const vectorField& Cf = mesh.Cf();
+        const label nP = mesh.nPoints();
+
+        labelList offset(nP + 1, 0);
+        for (label pointI = 0; pointI < nP; ++pointI)
+        {
+            offset[pointI + 1] = offset[pointI] + pointFaces[pointI].size();
+        }
+
+        // 0: in range, 1: too small, 2: too large, 3: both
+        List<unsigned char> result(offset[nP], 0);
+        labelList neigh1(offset[nP], UNDEF_LABEL);
+        labelList neigh2(offset[nP], UNDEF_LABEL);
+
+        smoothMeshThreads::parallelFor
+        (
+            nP,
+            [&](const label pointI)
+            {
+                forAll(pointFaces[pointI], pointFI)
+                {
+                    const label slot = offset[pointI] + pointFI;
+                    const label faceI = pointFaces[pointI][pointFI];
+                    label neighPI1 = UNDEF_LABEL;
+                    label neighPI2 = UNDEF_LABEL;
+                    getNeighbourPoints(mesh, pointI, faceI, &neighPI1, &neighPI2);
+                    neigh1[slot] = neighPI1;
+                    neigh2[slot] = neighPI2;
+
+                    // Same computation as restrictEdgeAngle
+                    const double angleDeg = edgeCenterEdgeAngleDeg
+                    (
+                        newPoints, Cf[faceI], pointI, neighPI1, neighPI2
+                    );
+
+                    unsigned char r = 0;
+                    if (angleDeg < minEdgeAngleInDegrees) r |= 1;
+                    if (angleDeg > maxEdgeAngleInDegrees) r |= 2;
+                    result[slot] = r;
+                }
+            }
+        );
+
+        for (label pointI = 0; pointI < nP; ++pointI)
+        {
+            for (label slot = offset[pointI]; slot < offset[pointI + 1]; ++slot)
+            {
+                const label ids[3] = {pointI, neigh1[slot], neigh2[slot]};
+                if (result[slot] & 1)
+                {
+                    for (const label i : ids)
+                    {
+                        newFrozenPoint[i] = true;
+                        isTooSmallEdgeAnglePoint[i] = true;
+                    }
+                }
+                if (result[slot] & 2)
+                {
+                    for (const label i : ids)
+                    {
+                        newFrozenPoint[i] = true;
+                        isTooLargeEdgeAnglePoint[i] = true;
+                    }
+                }
+            }
+        }
+    }
+    else
     forAll(mesh.points(), pointI)
     {
         // Loop through all faces at this point
