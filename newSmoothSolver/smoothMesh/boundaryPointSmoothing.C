@@ -980,6 +980,8 @@ int projectBoundaryPointsToEdgesAndSurfaces
     // TODO: Needs more testing to understand how to make this stable.
     const double faceCentroidBlendingFraction = 0.0;
 
+    label nNoProjection = 0;
+
     forAll(mesh.points(), pointI)
     {
         if (isInternalPoint[pointI])
@@ -999,6 +1001,18 @@ int projectBoundaryPointsToEdgesAndSurfaces
         {
             // Project neighboring surface mesh points to closest
             // feature edges and use the median as a new feature edge point
+
+            // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): a feature
+            // edge point whose surface neighbours are all feature edge or
+            // corner points has no projections; upstream divides 0/0 here
+            // (SIGFPE). Keep such a point where it is and freeze it.
+            if (nFeatureEdgeProjections[pointI] == 0)
+            {
+                newPoints[pointI] = mesh.points()[pointI];
+                isFrozenPoint[pointI] = true;
+                ++nNoProjection;
+                continue;
+            }
 
             const vector newPoint = featureEdgeProjections[pointI] / double(nFeatureEdgeProjections[pointI]);
             newPoints[pointI] = newPoint;
@@ -1046,6 +1060,13 @@ int projectBoundaryPointsToEdgesAndSurfaces
                     << abort(FatalError);
             }
         }
+    }
+
+    if (returnReduce(nNoProjection, sumOp<label>()) > 0)
+    {
+        Info<< "Froze " << returnReduce(nNoProjection, sumOp<label>())
+            << " feature edge points without surface neighbours"
+            << " to project" << endl;
     }
 
     return 0;
