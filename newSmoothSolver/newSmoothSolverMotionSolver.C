@@ -669,7 +669,9 @@ void newSmoothSolverMotionSolver::solve()
 
     for (label i = 0; i < centroidalIters_; ++i)
     {
-        fvM.movePoints(curPoints());
+        // The mesh is already at curPoints(): moved at the end of the
+        // previous iteration (or unmoved, zero displacement, before the
+        // first). Upstream main() also moves once per iteration.
 
         // Reset frozen points
         forAll(isFrozenPoint, pointI)

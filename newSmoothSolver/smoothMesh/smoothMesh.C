@@ -1019,7 +1019,7 @@ int findCellFacePair
 {
     label face0I = UNDEF_LABEL;
     label face1I = UNDEF_LABEL;
-    static const int nInternalFaces = mesh.owner().size();
+    const int nInternalFaces = mesh.owner().size();  // LOCAL DEVIATION: not static (mesh changes between calls in snappy)
 
     forAll (cellFaces[cellI], cellFaceI)
     {
@@ -1110,7 +1110,8 @@ int calcMinMaxFaceAngleForEdge
     const int pointI1,
     const vector coords1,
     const int pointI2,
-    const vector coords2
+    const vector coords2,
+    const pointField* faceAveragesPtr = nullptr
 )
 {
     // Find all faces of this edge
@@ -1156,7 +1157,12 @@ int calcMinMaxFaceAngleForEdge
     {
         // Get face center coordinates
         const label faceI = edgeFaces[edgeFaceI];
-        const vector fCoords = calcFaceCenter(mesh, faceI, pointI1, coords1, pointI2, coords2);
+        const vector fCoords =
+        (
+            faceAveragesPtr
+          ? (*faceAveragesPtr)[faceI]
+          : calcFaceCenter(mesh, faceI, pointI1, coords1, pointI2, coords2)
+        );
 
         // Project face center to the plane
         const vector cf = cCoords - fCoords;
@@ -1210,11 +1216,12 @@ int calcMinMaxFaceAngleForCurrentMeshEdge
     const labelListList& cellFaces,
     const label edgeI,
     double& minFaceAngle,
-    double& maxFaceAngle
+    double& maxFaceAngle,
+    const pointField* faceAveragesPtr = nullptr
 )
 {
     static const vector dummy = vector(0, 0, 0);
-    calcMinMaxFaceAngleForEdge(mesh, cellFaces, edgeI, minFaceAngle, maxFaceAngle, -1, dummy, -1, dummy);
+    calcMinMaxFaceAngleForEdge(mesh, cellFaces, edgeI, minFaceAngle, maxFaceAngle, -1, dummy, -1, dummy, faceAveragesPtr);
     return 0;
 }
 
@@ -1229,11 +1236,21 @@ int calcCurrentMinMaxFaceAnglesForEdges
     List<double>& maxFaceAnglesForEdges
 )
 {
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): performance only.
+    // The point-average face centre of each face is computed once here
+    // (same summation as calcFaceCenter, so the same values) instead of
+    // once per edge of the face.
+    pointField faceAverages(mesh.nFaces());
+    forAll(faceAverages, faceI)
+    {
+        faceAverages[faceI] = calcFaceCenter(mesh, faceI, -1, vector::zero, -1, vector::zero);
+    }
+
     forAll(mesh.edges(), edgeI)
     {
         double minAngle;
         double maxAngle;
-        calcMinMaxFaceAngleForCurrentMeshEdge(mesh, cellFaces, edgeI, minAngle, maxAngle);
+        calcMinMaxFaceAngleForCurrentMeshEdge(mesh, cellFaces, edgeI, minAngle, maxAngle, &faceAverages);
         minFaceAnglesForEdges[edgeI] = minAngle;
         maxFaceAnglesForEdges[edgeI] = maxAngle;
     }
@@ -1303,13 +1320,17 @@ int restrictFaceAngleDeterioration
 {
     // Calculate minimum and maximum face angles for all edges from
     // current mesh
-    static const size_t nEdges = size_t(mesh.nEdges());
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): nEdges and
+    // nPoints were "static const", i.e. taken from the first mesh in the
+    // process. Inside snappy the smoother runs on more than one mesh
+    // (smoothStage both); a different size would give wrong-size lists.
+    const size_t nEdges = size_t(mesh.nEdges());
     List<double> currentMinAnglesForEdges(nEdges, GREAT);
     List<double> currentMaxAnglesForEdges(nEdges, GREAT);
     calcCurrentMinMaxFaceAnglesForEdges(mesh, cellFaces, currentMinAnglesForEdges, currentMaxAnglesForEdges);
 
     // Map face angle information from edges to points
-    static const size_t nPoints = size_t(mesh.nPoints());
+    const size_t nPoints = size_t(mesh.nPoints());
     List<double> currentMinAnglesForPoints(nPoints, GREAT);
     List<double> currentMaxAnglesForPoints(nPoints, GREAT);
     mapCurrentMinMaxFaceAnglesToPoints(mesh, currentMinAnglesForEdges, currentMaxAnglesForEdges, currentMinAnglesForPoints, currentMaxAnglesForPoints);
