@@ -35,20 +35,22 @@ from upstream `src/`, then port the diff of upstream `main()` into `solve()`/`re
 | `solve()` vs `main()` | options read from `newSmoothSolverCoeffs` instead of argList | motion solver API |
 | `solve()` vs `main()` | no mesh/field writing, no `runTime++`; final points returned as `pointDisplacement` | snappy owns time and writing; the result must go through `curPoints()` so snappy's quality checks see it |
 | `solve()` vs `main()` | debug point fields (`isFeatureEdgePoint`, `isFrozenPoint`, ...) written only with `DebugSwitches { newSmoothSolver 1; }` at the last iteration | upstream writes them with every mesh write |
+| `readCoeffs()` | defaults of `minEdgeLength`, `maxStepLength`, `relStepFrac`, `relTol` kept at pre-port values | with upstream defaults the smoother produced 72 faces with negative face-decomposition tets on the reactor test (castellated input mesh, 100 iters; same 72 with standalone smoothMesh 7d0fba7 on the dumped mesh), snappy then finished with 73 illegal faces; with the pre-port defaults: 0 (results/stage1_summary.md) |
 | `readCoeffs()` | `minEdgeLength` default uses the adapter's own global min edge length (same value as upstream `getMeshStats`) | computed at construction |
 | `readCoeffs()` | edge/surface file paths are options (`initEdgesFile`, `targetEdgesFile`, `targetSurfacesFile`) | upstream hard-codes `constant/geometry/*.obj` (same defaults) |
 | `patchIdsFromDict()` | `smoothingPatches` defaults to all patches when the entry is missing | same as upstream (which sets `(".*")`) |
 
 ## Option mapping (`snapControls { solver newSmoothSolver; newSmoothSolverCoeffs { ... } }`)
 
-All upstream option names are unchanged between `39812f2` and `7d0fba7`; defaults changed:
+All upstream option names are unchanged between `39812f2` and `7d0fba7`. Upstream changed four
+defaults; **the adapter keeps its pre-port defaults** for them (local deviation, see below):
 
-| Upstream `-option` | Coeffs entry | Default before port | Default now (= upstream) |
+| Upstream `-option` | Coeffs entry | Adapter default (before and after port) | Upstream default at 7d0fba7 |
 |---|---|---|---|
 | `centroidalIters` | `centroidalIters` | 1000 | 1000 |
-| `relTol` | `relTol` | 0.02, **read but ignored** | 0.01, now stops iterations like upstream |
+| `relTol` | `relTol` | 0.02 (**now honoured**: before the port it was read but ignored, all iterations always ran) | 0.01 |
 | `minEdgeLength` | `minEdgeLength` | 0.5·meshMinEdge | 0.2·meshMinEdge |
-| `maxStepLength` | `maxStepLength` | 0.3·minEdgeLength (global) | VGREAT (local step control, upstream #19) |
+| `maxStepLength` | `maxStepLength` | 0.3·minEdgeLength | VGREAT (local step control, #19) |
 | `relStepFrac` | `relStepFrac` | 0.5 | 0.3 |
 | `totalMinFreeze`, `minAngle`, `maxAngle`, `edgeAngleConstraint`, `faceAngleConstraint` | same | false, 35, 160, true, true | unchanged |
 | `smoothingPatches` | `smoothingPatches` (wordRe list) | all | all |

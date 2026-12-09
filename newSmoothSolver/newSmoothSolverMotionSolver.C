@@ -55,7 +55,7 @@ newSmoothSolverMotionSolver::newSmoothSolverMotionSolver
 
     minEdgeLength_(0),
     maxStepLength_(0),
-    relStepFrac_(0.3),
+    relStepFrac_(0.5),
     totalMinFreeze_(false),
 
     minAngle_(35),
@@ -72,7 +72,7 @@ newSmoothSolverMotionSolver::newSmoothSolverMotionSolver
     maxLayers_(4),
 
     internalSmoothingBlendingFraction_(0),
-    relTol_(0.01),
+    relTol_(0.02),
 
     centroidalIters_(1000),
     writeInterval_(1000),
@@ -110,7 +110,7 @@ newSmoothSolverMotionSolver::newSmoothSolverMotionSolver
 
     minEdgeLength_(0),
     maxStepLength_(0),
-    relStepFrac_(0.3),
+    relStepFrac_(0.5),
     totalMinFreeze_(false),
 
     minAngle_(35),
@@ -127,7 +127,7 @@ newSmoothSolverMotionSolver::newSmoothSolverMotionSolver
     maxLayers_(4),
 
     internalSmoothingBlendingFraction_(0),
-    relTol_(0.01),
+    relTol_(0.02),
 
     centroidalIters_(1000),
     writeInterval_(1000),
@@ -225,18 +225,32 @@ void newSmoothSolverMotionSolver::readCoeffs
         dict.lookupOrDefault<scalar>
         (
             "minEdgeLength",
-            0.2*meshMin
+            0.5*meshMin
         );
 
     maxStepLength_ =
         dict.lookupOrDefault<scalar>
         (
             "maxStepLength",
-            VGREAT   // upstream: local step length control (#19)
+            0.3*minEdgeLength_
         );
 
+    // Defaults of minEdgeLength, maxStepLength, relStepFrac and relTol are
+    // the adapter's pre-port values, not upstream 7d0fba7 ones
+    // (0.2*meshMin, VGREAT, 0.3, 0.01): inside snappy the smoother runs on
+    // the castellated mesh, where the upstream defaults produced negative
+    // face-decomposition tets (see SYNC.md). Set the entries to get them.
+    if (maxStepLength_ > 0.5*minEdgeLength_)
+    {
+        WarningInFunction
+            << "The maximum allowed step length is more than "
+            << "half of the minimum edge length. This may cause "
+            << "instability in smoothing."
+            << nl << endl;
+    }
+
     relStepFrac_ =
-        dict.lookupOrDefault<scalar>("relStepFrac", 0.3);
+        dict.lookupOrDefault<scalar>("relStepFrac", 0.5);
 
     totalMinFreeze_ =
         dict.lookupOrDefault<bool>("totalMinFreeze", false);
@@ -288,7 +302,7 @@ void newSmoothSolverMotionSolver::readCoeffs
         );
 
     relTol_ =
-        dict.lookupOrDefault<scalar>("relTol", 0.01);
+        dict.lookupOrDefault<scalar>("relTol", 0.02);
 
     centroidalIters_ =
         dict.lookupOrDefault<label>("centroidalIters", 1000);
