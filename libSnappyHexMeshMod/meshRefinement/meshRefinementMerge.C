@@ -26,6 +26,7 @@ License
 
 \*---------------------------------------------------------------------------*/
 
+#include "polyMeshTetDecomposition.H"
 #include "meshRefinement.H"
 #include "combineFaces.H"
 #include "polyTopoChange.H"
@@ -437,30 +438,97 @@ Foam::label Foam::meshRefinement::mergePatchFacesUndo
                 dryRun_
             );
 
-            //if (checkEdgeConnectivity)
-            //{
-            //    Info<< "Checking edge-face connectivity (duplicate faces"
-            //        << " or non-consecutive shared vertices)" << endl;
-            //
-            //    label nOldSize = errorFaces.size();
-            //
-            //    hasErrors =
-            //        mesh_.checkFaceFaces
-            //        (
-            //            false,
-            //            &errorFaces
-            //        )
-            //     || hasErrors;
-            //
-            //    Info<< "Detected additional "
-            //        <<  returnReduce
-            //            (
-            //                errorFaces.size() - nOldSize,
-            //                sumOp<label>()
-            //            )
-            //        << " faces with illegal face-face connectivity"
-            //        << endl;
-            //}
+            // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): also undo
+            // merges that leave faces with illegal face-face connectivity
+            // (duplicate faces, non-consecutive shared points); upstream has
+            // this check commented out. A cell on the reactor impeller kept a
+            // pentagon with three collinear points sharing them with a
+            // triangle. meshQualityControls checkFaceFaces false: as upstream.
+            if (motionDict.getOrDefault<bool>("checkFaceFaces", true))
+            {
+                const label nOldSize = errorFaces.size();
+
+                // checkFaceFaces returns false even with errors: count them
+                mesh_.checkFaceFaces(false, &errorFaces);
+
+                const label nFaceFaces = returnReduce
+                (
+                    errorFaces.size() - nOldSize,
+                    sumOp<label>()
+                );
+                hasErrors = hasErrors || nFaceFaces > 0;
+
+                Info<< "Detected additional " << nFaceFaces
+                    << " faces with illegal face-face connectivity"
+                    << endl;
+            }
+
+            // LOCAL DEVIATION (centroidalSmoothing): checkMesh's face tets
+            // (edge, face centre, cell centre); snappy's checks use the tets
+            // from a face base point, so a merged face can pass them and fail
+            // checkMesh. meshQualityControls checkFaceTets false: as upstream.
+            if (motionDict.getOrDefault<bool>("checkFaceTets", true))
+            {
+                const label nOldSize = errorFaces.size();
+
+                polyMeshTetDecomposition::checkFaceTets
+                (
+                    mesh_,
+                    polyMeshTetDecomposition::minTetQuality,
+                    false,
+                    &errorFaces
+                );
+                // checkFaceTets leaves out the neighbour tets of coupled faces
+                // (centroidalSmoothing): check them as for an internal face
+                {
+                    const vectorField& cc = mesh_.cellCentres();
+                    const vectorField& fc = mesh_.faceCentres();
+                    const pointField& pts = mesh_.points();
+                    pointField neiCc;
+                    syncTools::swapBoundaryCellPositions(mesh_, cc, neiCc);
+                    for (const polyPatch& pp : mesh_.boundaryMesh())
+                    {
+                        if (!pp.coupled())
+                        {
+                            continue;
+                        }
+                        forAll(pp, i)
+                        {
+                            const label facei = pp.start() + i;
+                            const face& f = mesh_.faces()[facei];
+                            forAll(f, fp)
+                            {
+                                if
+                                (
+                                    tetPointRef
+                                    (
+                                        pts[f[fp]],
+                                        pts[f.nextLabel(fp)],
+                                        fc[facei],
+                                        neiCc[facei - mesh_.nInternalFaces()]
+                                    ).quality()
+                                  < polyMeshTetDecomposition::minTetQuality
+                                )
+                                {
+                                    errorFaces.insert(facei);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const label nFaceTets = returnReduce
+                (
+                    errorFaces.size() - nOldSize,
+                    sumOp<label>()
+                );
+                hasErrors = hasErrors || nFaceTets > 0;
+
+                Info<< "Detected additional " << nFaceTets
+                    << " faces with low quality face tets (checkMesh)"
+                    << endl;
+            }
 
             if (!hasErrors)
             {
@@ -933,26 +1001,97 @@ Foam::label Foam::meshRefinement::mergeEdgesUndo
                 errorFaces,
                 dryRun_
             );
-            //if (checkEdgeConnectivity)
-            //{
-            //    Info<< "Checking edge-face connectivity (duplicate faces"
-            //        << " or non-consecutive shared vertices)" << endl;
-            //
-            //    label nOldSize = errorFaces.size();
-            //
-            //    hasErrors =
-            //        mesh_.checkFaceFaces
-            //        (
-            //            false,
-            //            &errorFaces
-            //        )
-            //     || hasErrors;
-            //
-            //    Info<< "Detected additional "
-            //        << returnReduce(errorFaces.size()-nOldSize,sumOp<label>())
-            //        << " faces with illegal face-face connectivity"
-            //        << endl;
-            //}
+            // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): also undo
+            // merges that leave faces with illegal face-face connectivity
+            // (duplicate faces, non-consecutive shared points); upstream has
+            // this check commented out. A cell on the reactor impeller kept a
+            // pentagon with three collinear points sharing them with a
+            // triangle. meshQualityControls checkFaceFaces false: as upstream.
+            if (motionDict.getOrDefault<bool>("checkFaceFaces", true))
+            {
+                const label nOldSize = errorFaces.size();
+
+                // checkFaceFaces returns false even with errors: count them
+                mesh_.checkFaceFaces(false, &errorFaces);
+
+                const label nFaceFaces = returnReduce
+                (
+                    errorFaces.size() - nOldSize,
+                    sumOp<label>()
+                );
+                hasErrors = hasErrors || nFaceFaces > 0;
+
+                Info<< "Detected additional " << nFaceFaces
+                    << " faces with illegal face-face connectivity"
+                    << endl;
+            }
+
+            // LOCAL DEVIATION (centroidalSmoothing): checkMesh's face tets
+            // (edge, face centre, cell centre); snappy's checks use the tets
+            // from a face base point, so a merged face can pass them and fail
+            // checkMesh. meshQualityControls checkFaceTets false: as upstream.
+            if (motionDict.getOrDefault<bool>("checkFaceTets", true))
+            {
+                const label nOldSize = errorFaces.size();
+
+                polyMeshTetDecomposition::checkFaceTets
+                (
+                    mesh_,
+                    polyMeshTetDecomposition::minTetQuality,
+                    false,
+                    &errorFaces
+                );
+                // checkFaceTets leaves out the neighbour tets of coupled faces
+                // (centroidalSmoothing): check them as for an internal face
+                {
+                    const vectorField& cc = mesh_.cellCentres();
+                    const vectorField& fc = mesh_.faceCentres();
+                    const pointField& pts = mesh_.points();
+                    pointField neiCc;
+                    syncTools::swapBoundaryCellPositions(mesh_, cc, neiCc);
+                    for (const polyPatch& pp : mesh_.boundaryMesh())
+                    {
+                        if (!pp.coupled())
+                        {
+                            continue;
+                        }
+                        forAll(pp, i)
+                        {
+                            const label facei = pp.start() + i;
+                            const face& f = mesh_.faces()[facei];
+                            forAll(f, fp)
+                            {
+                                if
+                                (
+                                    tetPointRef
+                                    (
+                                        pts[f[fp]],
+                                        pts[f.nextLabel(fp)],
+                                        fc[facei],
+                                        neiCc[facei - mesh_.nInternalFaces()]
+                                    ).quality()
+                                  < polyMeshTetDecomposition::minTetQuality
+                                )
+                                {
+                                    errorFaces.insert(facei);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const label nFaceTets = returnReduce
+                (
+                    errorFaces.size() - nOldSize,
+                    sumOp<label>()
+                );
+                hasErrors = hasErrors || nFaceTets > 0;
+
+                Info<< "Detected additional " << nFaceTets
+                    << " faces with low quality face tets (checkMesh)"
+                    << endl;
+            }
 
             if (!hasErrors)
             {

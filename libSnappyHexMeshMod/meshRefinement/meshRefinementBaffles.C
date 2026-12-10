@@ -4791,6 +4791,12 @@ void Foam::meshRefinement::baffleAndSplitMesh
         ++runTime;
     }
 
+    // centroidalSmoothing: fill the pinches of the kept cells (fillPinches)
+    if (fillPinches_)
+    {
+        fillPinches(locationsInMesh);
+    }
+
     splitMeshRegions
     (
         globalToMasterPatch,
@@ -6309,6 +6315,369 @@ Foam::autoPtr<Foam::mapPolyMesh> Foam::meshRefinement::zonify
     updateMesh(map(), labelList());
 
     return map;
+}
+
+
+
+
+
+// * * * * * * * * * * * centroidalSmoothing: pinches  * * * * * * * * * * * //
+// Not in upstream snappyHexMesh (see SYNC.md). A pinch: kept cells touching
+// only at a point or an edge. snappy duplicates such points
+// (dupNonManifoldPoints) but the cells stay pinched; a cell attached to the
+// rest by two faces at a pinch has a zero checkMesh determinant.
+
+Foam::labelList Foam::meshRefinement::starComponents
+(
+    const polyMesh& mesh,
+    const labelUList& kc,
+    const boolList& blocked
+)
+{
+    const cellList& cells = mesh.cells();
+    const labelList& own = mesh.faceOwner();
+    const labelList& nei = mesh.faceNeighbour();
+
+    labelList comp(identity(kc.size()));
+    bool changed = true;
+    while (changed)
+    {
+        changed = false;
+        forAll(kc, i)
+        {
+            for (const label facei : cells[kc[i]])
+            {
+                if (!mesh.isInternalFace(facei) || blocked[facei])
+                {
+                    continue;
+                }
+                const label other =
+                    (own[facei] == kc[i] ? nei[facei] : own[facei]);
+                const label j = kc.find(other);
+                if (j >= 0 && comp[j] != comp[i])
+                {
+                    const label m = min(comp[i], comp[j]);
+                    comp[i] = m;
+                    comp[j] = m;
+                    changed = true;
+                }
+            }
+        }
+    }
+    return comp;
+}
+
+
+Foam::labelList Foam::meshRefinement::findPinchPoints
+(
+    const polyMesh& mesh,
+    const boolList& keep,
+    const boolList& blocked
+)
+{
+    const labelListList& pointCells = mesh.pointCells();
+
+    // The cells around a point on a coupled patch span processors
+    bitSet onCoupled(mesh.nPoints());
+    for (const polyPatch& pp : mesh.boundaryMesh())
+    {
+        if (pp.coupled())
+        {
+            onCoupled.set(pp.meshPoints());
+        }
+    }
+
+    DynamicList<label> pinches;
+    DynamicList<label> kc;
+    forAll(pointCells, pointi)
+    {
+        if (onCoupled.test(pointi))
+        {
+            continue;
+        }
+        kc.clear();
+        for (const label celli : pointCells[pointi])
+        {
+            if (keep[celli])
+            {
+                kc.append(celli);
+            }
+        }
+        if (kc.size() < 2)
+        {
+            continue;
+        }
+        const labelList comp(starComponents(mesh, kc, blocked));
+        for (const label c : comp)
+        {
+            if (c != comp[0])
+            {
+                pinches.append(pointi);
+                break;
+            }
+        }
+    }
+    return labelList(std::move(pinches));
+}
+
+
+Foam::boolList Foam::meshRefinement::keptCells
+(
+    const pointField& locationsInMesh,
+    const boolList& blocked
+) const
+{
+    const regionSplit cellRegion(mesh_, blocked);
+    boolList keepRegion(cellRegion.nRegions(), false);
+    for (const point& pt : locationsInMesh)
+    {
+        const label celli = mesh_.findCell(pt);
+        label regioni = (celli >= 0 ? cellRegion[celli] : -1);
+        reduce(regioni, maxOp<label>());
+        if (regioni >= 0)
+        {
+            keepRegion[regioni] = true;
+        }
+    }
+    boolList keep(mesh_.nCells());
+    forAll(keep, celli)
+    {
+        keep[celli] = keepRegion[cellRegion[celli]];
+    }
+    return keep;
+}
+
+
+Foam::label Foam::meshRefinement::fillPinches
+(
+    const pointField& locationsInMesh
+)
+{
+    Info<< nl << "Filling pinches (centroidalSmoothing)" << nl
+        << "-------------------------------------" << nl << endl;
+
+    label nFilledTotal = 0;
+    for (label iter = 0; iter < 10; ++iter)
+    {
+        // Baffles are boundary faces now: no blocked internal faces
+        const boolList blocked(mesh_.nFaces(), false);
+        const boolList keep(keptCells(locationsInMesh, blocked));
+        const labelList pinches(findPinchPoints(mesh_, keep, blocked));
+
+        // Baffle partner of each boundary face
+        labelList partner(mesh_.nFaces(), -1);
+        for
+        (
+            const labelPair& c
+          : localPointRegion::findDuplicateFacePairs(mesh_)
+        )
+        {
+            partner[c.first()] = c.second();
+            partner[c.second()] = c.first();
+        }
+
+        // Cells with a face on a coupled patch are not filled (the walling
+        // off would have to be synced across processors)
+        bitSet onCoupled(mesh_.nCells());
+        for (const polyPatch& pp : mesh_.boundaryMesh())
+        {
+            if (pp.coupled())
+            {
+                onCoupled.set(pp.faceCells());
+            }
+        }
+
+        const labelListList& pointCells = mesh_.pointCells();
+        const cellList& cells = mesh_.cells();
+        const labelList& own = mesh_.faceOwner();
+        const labelList& nei = mesh_.faceNeighbour();
+        const vectorField& cc = mesh_.cellCentres();
+
+        labelHashSet fill;
+        label nAcrossSurface = 0, nNoBridge = 0;
+        DynamicList<label> kc;
+        for (const label pointi : pinches)
+        {
+            kc.clear();
+            for (const label celli : pointCells[pointi])
+            {
+                if (keep[celli])
+                {
+                    kc.append(celli);
+                }
+            }
+            const labelList comp(starComponents(mesh_, kc, blocked));
+
+            // Only across fluid: no surface between two touching kept cells
+            // of different components (a surface: a wall thinner than a cell,
+            // left as is: snapping pulls the duplicated points apart)
+            label other = -1;
+            forAll(comp, j)
+            {
+                if (comp[j] != comp[0])
+                {
+                    other = j;
+                    break;
+                }
+            }
+            {
+                labelList surf;
+                List<pointIndexHit> hit;
+                surfaces_.findAnyIntersection
+                (
+                    pointField(1, cc[kc[0]]),
+                    pointField(1, cc[kc[other]]),
+                    surf,
+                    hit
+                );
+                if (surf[0] != -1)
+                {
+                    ++nAcrossSurface;
+                    continue;
+                }
+            }
+
+            // A removed cell around the point with baffles to kept cells of
+            // two components
+            bool found = false;
+            for (const label r : pointCells[pointi])
+            {
+                if (keep[r] || onCoupled.test(r))
+                {
+                    continue;
+                }
+                if (fill.found(r))
+                {
+                    found = true;
+                    break;
+                }
+                label c1 = -1;
+                bool bridges = false;
+                for (const label facei : cells[r])
+                {
+                    const label pf = partner[facei];
+                    if (pf < 0)
+                    {
+                        continue;
+                    }
+                    const label j = kc.find(own[pf]);
+                    if (j < 0)
+                    {
+                        continue;
+                    }
+                    if (c1 < 0)
+                    {
+                        c1 = comp[j];
+                    }
+                    else if (comp[j] != c1)
+                    {
+                        bridges = true;
+                        break;
+                    }
+                }
+                if (bridges)
+                {
+                    fill.insert(r);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+            {
+                ++nNoBridge;
+            }
+        }
+
+        const label nFill = returnReduce(fill.size(), sumOp<label>());
+        Info<< "    iteration " << iter << ": "
+            << returnReduce(pinches.size(), sumOp<label>())
+            << " pinch points, "
+            << returnReduce(nAcrossSurface, sumOp<label>())
+            << " across a surface (kept), "
+            << returnReduce(nNoBridge, sumOp<label>())
+            << " without a bridging cell; filling " << nFill << " cells"
+            << endl;
+        if (nFill == 0)
+        {
+            break;
+        }
+        nFilledTotal += nFill;
+
+        // 1. Wall the filled cells off from the cells that stay removed:
+        //    baffles on their internal faces to them, on the patch of one of
+        //    their baffles to a kept cell
+        {
+            labelList ownPatch(mesh_.nFaces(), -1);
+            labelList neiPatch(mesh_.nFaces(), -1);
+            label nWall = 0;
+            for (const label r : fill)
+            {
+                label patchi = -1;
+                for (const label facei : cells[r])
+                {
+                    const label pf = partner[facei];
+                    if (pf >= 0 && keep[own[pf]])
+                    {
+                        patchi = mesh_.boundaryMesh().whichPatch(facei);
+                        break;
+                    }
+                }
+                for (const label facei : cells[r])
+                {
+                    if (!mesh_.isInternalFace(facei))
+                    {
+                        continue;
+                    }
+                    const label other =
+                        (own[facei] == r ? nei[facei] : own[facei]);
+                    if (keep[other] || fill.found(other))
+                    {
+                        continue;
+                    }
+                    ownPatch[facei] = patchi;
+                    neiPatch[facei] = patchi;
+                    ++nWall;
+                }
+            }
+            if (returnReduceOr(nWall))
+            {
+                autoPtr<mapPolyMesh> map = createBaffles(ownPatch, neiPatch);
+                labelHashSet newFill;
+                for (const label r : fill)
+                {
+                    newFill.insert(map().reverseCellMap()[r]);
+                }
+                fill.transfer(newFill);
+            }
+        }
+
+        // 2. Join them to the kept cells: merge their baffles to kept (or
+        //    filled) cells
+        {
+            const boolList keep2(keptCells(locationsInMesh, blocked));
+            const labelList& own2 = mesh_.faceOwner();
+            DynamicList<labelPair> merge;
+            for
+            (
+                const labelPair& c
+              : localPointRegion::findDuplicateFacePairs(mesh_)
+            )
+            {
+                const label o1 = own2[c.first()];
+                const label o2 = own2[c.second()];
+                const bool f1 = fill.found(o1);
+                const bool f2 = fill.found(o2);
+                if ((f1 && (f2 || keep2[o2])) || (f2 && keep2[o1]))
+                {
+                    merge.append(c);
+                }
+            }
+            mergeBaffles(merge, Map<label>());
+        }
+    }
+
+    Info<< "Filled " << nFilledTotal << " cells at pinches" << nl << endl;
+    return nFilledTotal;
 }
 
 

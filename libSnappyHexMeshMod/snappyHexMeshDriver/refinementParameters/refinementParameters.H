@@ -126,6 +126,27 @@ class refinementParameters
         //- Force final balancing after castellation
         const bool balanceAtEnd_;
 
+        // centroidalSmoothing (not in upstream snappyHexMesh)
+
+        //- Refinement passes around pinches (kept cells touching only at a
+        //  point or an edge) before the mesh is split
+        const label nPinchRefine_;
+
+        //- Highest cell level the clean-up refinements (pinch,
+        //  determinant) may reach (-1: highest surface level + 1)
+        const label maxCleanupLevel_;
+
+        //- Refinement passes, after the mesh is split, of the kept cells
+        //  with a determinant below minDetRefine
+        const label nDetRefine_;
+
+        //- Determinant threshold of nDetRefine (checkMesh: 1e-3)
+        const scalar minDetRefine_;
+
+        //- Fill the pinches left after splitting with a removed cell that
+        //  bridges them (only across fluid: no surface between the cells)
+        const bool fillPinches_;
+
         //const bool dryRun_;
 
 
@@ -282,6 +303,36 @@ public:
             bool balanceAtEnd() const
             {
                 return balanceAtEnd_;
+            }
+
+            //- Refinement passes around pinches (centroidalSmoothing)
+            label nPinchRefine() const
+            {
+                return nPinchRefine_;
+            }
+
+            //- Level cap of the clean-up refinements (centroidalSmoothing)
+            label maxCleanupLevel() const
+            {
+                return maxCleanupLevel_;
+            }
+
+            //- Determinant refinement passes (centroidalSmoothing)
+            label nDetRefine() const
+            {
+                return nDetRefine_;
+            }
+
+            //- Determinant refinement threshold (centroidalSmoothing)
+            scalar minDetRefine() const
+            {
+                return minDetRefine_;
+            }
+
+            //- Fill pinches with bridging cells (centroidalSmoothing)
+            bool fillPinches() const
+            {
+                return fillPinches_;
             }
 
 

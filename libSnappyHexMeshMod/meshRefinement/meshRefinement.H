@@ -170,6 +170,9 @@ private:
         //- Reference to mesh
         fvMesh& mesh_;
 
+        //- centroidalSmoothing: fill pinches in baffleAndSplitMesh
+        bool fillPinches_ = false;
+
         //- Tolerance used for sorting coordinates (used in 'less' routine)
         const scalar mergeDistance_;
 
@@ -1511,6 +1514,49 @@ public:
                 const List<labelPair>&,
                 const Map<label>& faceToPatch
             );
+
+            // centroidalSmoothing: pinches (not in upstream snappyHexMesh)
+
+                //- Points where the kept cells around them are not connected
+                //  through faces that are internal and not blocked (cells
+                //  touching only at the point or at an edge, or separated by
+                //  a blocked face). Points on coupled patches are skipped.
+                static labelList findPinchPoints
+                (
+                    const polyMesh& mesh,
+                    const boolList& keep,
+                    const boolList& blocked
+                );
+
+                //- Components of the cells kc (around a point) connected
+                //  through internal faces that are not blocked
+                static labelList starComponents
+                (
+                    const polyMesh& mesh,
+                    const labelUList& kc,
+                    const boolList& blocked
+                );
+
+                //- Cells of the regions containing locationsInMesh, the
+                //  blocked faces separating regions
+                boolList keptCells
+                (
+                    const pointField& locationsInMesh,
+                    const boolList& blocked
+                ) const;
+
+                //- After the baffles are created: fill each pinch of the
+                //  kept cells across fluid (no surface between the touching
+                //  cells) with a removed cell that bridges it (its baffles to
+                //  kept cells merged, its faces to removed cells baffled).
+                //  Returns the number of filled cells.
+                label fillPinches(const pointField& locationsInMesh);
+
+                //- Fill pinches in baffleAndSplitMesh
+                void setFillPinches(const bool fill)
+                {
+                    fillPinches_ = fill;
+                }
 
             //- Merge all baffles on faceZones
             autoPtr<mapPolyMesh> mergeZoneBaffles
