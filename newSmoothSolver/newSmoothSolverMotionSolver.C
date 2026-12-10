@@ -77,7 +77,10 @@ newSmoothSolverMotionSolver::newSmoothSolverMotionSolver
     centroidalIters_(1000),
     writeInterval_(1000),
 
-    distanceTolerance_(0)
+    distanceTolerance_(0),
+
+    boundarySmoothing_(true),
+    useSnappyFeatures_(true)
 {
     readCoeffs(mesh, coeffDict());
 }
@@ -132,7 +135,10 @@ newSmoothSolverMotionSolver::newSmoothSolverMotionSolver
     centroidalIters_(1000),
     writeInterval_(1000),
 
-    distanceTolerance_(0)
+    distanceTolerance_(0),
+
+    boundarySmoothing_(true),
+    useSnappyFeatures_(true)
 {
     readCoeffs(mesh, coeffDict());
 }
@@ -267,6 +273,12 @@ void newSmoothSolverMotionSolver::readCoeffs
     faceAngleConstraint_ =
         dict.lookupOrDefault<bool>("faceAngleConstraint", true);
 
+    boundarySmoothing_ =
+        dict.lookupOrDefault<bool>("boundarySmoothing", true);
+
+    useSnappyFeatures_ =
+        dict.lookupOrDefault<bool>("useSnappyFeatures", true);
+
     // Threads per process for the smoothing core (centroidalSmoothing
     // only; results do not depend on it)
     smoothMeshThreads::nThreads() =
@@ -335,6 +347,8 @@ void newSmoothSolverMotionSolver::readCoeffs
         << "    edgeAngleConstraint = " << edgeAngleConstraint_ << nl
         << "    faceAngleConstraint = " << faceAngleConstraint_ << nl
         << "    nThreads = " << smoothMeshThreads::nThreads() << nl
+        << "    boundarySmoothing = " << boundarySmoothing_ << nl
+        << "    useSnappyFeatures = " << useSnappyFeatures_ << nl
         << "    layerEdgeLength = " << layerEdgeLength_ << nl
         << "    minLayers = " << minLayers_ << nl
         << "    maxLayers = " << maxLayers_ << nl
@@ -490,6 +504,35 @@ void newSmoothSolverMotionSolver::solve()
         dimensionedScalar(dimless, 0)
     );
 
+    // Classification from snappyHexMesh (centroidalSmoothing): the points
+    // snappy attracted to feature edges (constraint 2) and feature points
+    // (constraint 3) in its last morph iteration. They go through the same
+    // path as classification read from files; the edge meshes are then only
+    // used as projection targets.
+    bool snappyFeatures = false;
+    // Points of patches snappy does not snap (snappyFeatureConstraint -1)
+    boolList notSnappedPoint(mesh.nPoints(), false);
+    if (boundarySmoothing_ && useSnappyFeatures_)
+    {
+        const pointScalarField* fcPtr =
+            mesh.findObject<pointScalarField>("snappyFeatureConstraint");
+
+        if (fcPtr)
+        {
+            snappyFeatures = true;
+            const scalarField& fc = fcPtr->primitiveField();
+            forAll(fc, pointI)
+            {
+                notSnappedPoint[pointI] = (fc[pointI] < -0.5);
+                const label n = label(fc[pointI] + 0.5);
+                isCornerPointIO.primitiveFieldRef()[pointI] = (n == 3);
+                isFeatureEdgePointIO.primitiveFieldRef()[pointI] = (n == 2);
+            }
+            Info << "Feature edge and corner points from snappyHexMesh"
+                 << " feature snapping (snappyFeatureConstraint)" << endl;
+        }
+    }
+
     // Determine do the pointScalarFields contain classification data
     bool foundClassificationDataInFiles = false;
     const label nCorners = gMax(isCornerPointIO);
@@ -507,7 +550,12 @@ void newSmoothSolverMotionSolver::solve()
 
     // Check prerequisites for carrying out boundary point smoothing
     bool doBoundarySmoothing = false;
-    if ((fileExists(targetSurfacesFileString)) and
+    if (! boundarySmoothing_)
+    {
+        Info << "Boundary point smoothing is disabled (boundarySmoothing false):"
+             << " boundary points are frozen" << endl << endl;
+    }
+    else if ((fileExists(targetSurfacesFileString)) and
         ((fileExists(initEdgesFileString)) or (foundClassificationDataInFiles)) and
         (smoothingPatchIds.size() > 0))
     {
@@ -604,6 +652,92 @@ void newSmoothSolverMotionSolver::solve()
         Info << endl << "Starting to build targetEdgeStrings (this may take a while)" << endl;
         findEdgeMeshStrings(targetEdgeStrings, targetEdges);
         Info << endl;
+
+        // A point snappy snapped to a feature point is a corner only if the
+        // target edge mesh has a corner (a point without exactly two edges)
+        // there; otherwise (e.g. a kink inside an edge string) it is kept as
+        // a feature edge point. Corners take the closest edge mesh corner as
+        // their target, which may be far away.
+        if (snappyFeatures)
+        {
+            const edgeMesh& em = targetEdges();
+            boolList noCorner(mesh.nPoints(), false);
+            forAll(mesh.points(), pointI)
+            {
+                if (isCornerPointIO[pointI] < 0.5) continue;
+
+                const point& pt = mesh.points()[pointI];
+                scalar d = GREAT;
+                forAll(em.points(), emPointI)
+                {
+                    if (em.pointEdges()[emPointI].size() != 2)
+                    {
+                        d = min(d, mag(pt - em.points()[emPointI]));
+                    }
+                }
+                noCorner[pointI] = (d > 0.5*minEdgeLengths[pointI]);
+            }
+            syncPL(noCorner, orEqOp<bool>(), false);
+
+            label nMoved = 0;
+            forAll(noCorner, pointI)
+            {
+                if (noCorner[pointI])
+                {
+                    isCornerPointIO.primitiveFieldRef()[pointI] = 0;
+                    isFeatureEdgePointIO.primitiveFieldRef()[pointI] = 1;
+                    ++nMoved;
+                }
+            }
+            Info << "snappy feature points without an edge mesh corner,"
+                 << " treated as feature edge points: "
+                 << returnReduce(nMoved, sumOp<label>()) << endl;
+
+            // Boundary points of patches snappy does not snap (e.g. the
+            // background mesh's outer boundary lying on the surface) are
+            // classified by their distance to the initial edges, as without
+            // snappy (classifyBoundaryPoints), but with a tolerance of 0.1 of
+            // their shortest edge: they are on the analytic feature, the
+            // edge mesh is a polyline (reactor: 3e-6..1.3e-5 apart, while
+            // distanceTolerance is ~1e-8). Otherwise they slide off it.
+            const edgeMesh& iem = initEdges();
+            label nAddedEdge = 0, nAddedCorner = 0;
+            forAll(mesh.points(), pointI)
+            {
+                if (isInternalPoint[pointI] || !notSnappedPoint[pointI])
+                {
+                    continue;
+                }
+                const scalar tol = 0.1*minEdgeLengths[pointI];
+
+                const point& pt = mesh.points()[pointI];
+                point projPoint;
+                label dummy, dummy2, dummy3;
+                label closestEdgePointI = UNDEF_LABEL;
+                findClosestEdgeInfo(pt, iem, labelList(), -1, labelList(), distanceTolerance_, projPoint, dummy, dummy2, closestEdgePointI, dummy3);
+
+                if
+                (
+                    mag(pt - iem.points()[closestEdgePointI]) < tol
+                 && iem.pointEdges()[closestEdgePointI].size() != 2
+                )
+                {
+                    isCornerPointIO.primitiveFieldRef()[pointI] = 1;
+                    ++nAddedCorner;
+                }
+                else if (mag(pt - projPoint) < tol)
+                {
+                    isFeatureEdgePointIO.primitiveFieldRef()[pointI] = 1;
+                    ++nAddedEdge;
+                }
+            }
+            Info << "Points of patches snappy does not snap, on the initial edges,"
+                 << " added: feature edge points "
+                 << returnReduce(nAddedEdge, sumOp<label>())
+                 << ", corner points "
+                 << returnReduce(nAddedCorner, sumOp<label>())
+                 << endl << endl;
+        }
     }
     else
     {

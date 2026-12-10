@@ -73,6 +73,18 @@ class newSmoothSolverMotionSolver
 
     scalar distanceTolerance_;
 
+    // centroidalSmoothing options (not in upstream smoothMesh)
+
+    //- Smooth (project) boundary points; false: boundary points frozen,
+    //  surfaces and edge meshes not read. snappy sets it false for the
+    //  smoothing pass before snapping.
+    bool boundarySmoothing_;
+
+    //- Take feature edge and corner points from the snappyFeatureConstraint
+    //  point field (registered by snappyHexMesh) when it is there, instead
+    //  of from their distance to the initial edge mesh
+    bool useSnappyFeatures_;
+
     // Private Member Functions
 
     static scalar meshMinEdgeLength(const polyMesh& mesh);

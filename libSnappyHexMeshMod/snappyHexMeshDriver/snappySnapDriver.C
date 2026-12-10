@@ -52,6 +52,7 @@ Description
 #include "profiling.H"
 #include "addPatchCellLayer.H"
 #include "displacementMotionSolver.H"
+#include "emptyPolyPatch.H"
 #include "snappyLayerDriver.H"
 #include "IOmanip.H"
 
@@ -2674,9 +2675,11 @@ void Foam::snappySnapDriver::doSnap
     // Smoother (snapControls/solver) without buffer layers: when to run it.
     //   smoothStage both;       (default) beforeSnap, then afterSnap
     //   smoothStage afterSnap;  once, after the feature snap iterations
-    //                           (feature edges are detected)
-    //   smoothStage beforeSnap; once, on the castellated mesh (old behaviour;
-    //                           no feature edge points are found, issue 4)
+    //   smoothStage beforeSnap; once, on the castellated mesh
+    // beforeSnap pass: interior only (boundarySmoothing false), boundary
+    // points are not projected to the surfaces or feature edges.
+    // afterSnap pass: feature edge/corner points are the ones snappy snapped
+    // to features (snappyFeatureConstraint), projected to the eMesh edges.
     bool smoothBeforeSnap = false;
     bool smoothAfterSnap = false;
     if
@@ -3335,6 +3338,17 @@ void Foam::snappySnapDriver::doSnap
                 );
             }
 
+            // Before snapping the boundary points are castellated points,
+            // not yet on the surface: the smoother must not project them to
+            // the surfaces or feature edges (it would move points from one
+            // patch's surface to another's). Only the interior is smoothed;
+            // boundary points stay where they are (boundarySmoothing false).
+            dictionary beforeSnapDict(snapDict);
+            beforeSnapDict.subDictOrAdd
+            (
+                snapDict.get<word>("solver") + "Coeffs"
+            ).set("boundarySmoothing", false);
+
             const pointMesh& pMesh = pointMesh::New(mesh);
             {
                 autoPtr<displacementMotionSolver> motionPtr
@@ -3342,9 +3356,8 @@ void Foam::snappySnapDriver::doSnap
                     makeMotionSolver
                     (
                         pMesh,
-                        snapDict,
+                        beforeSnapDict,
                         bufPatchIDs
-                        //patchConstraints
                     )
                 );
                 // Solve internal displacement
@@ -3406,6 +3419,34 @@ void Foam::snappySnapDriver::doSnap
         vectorField patchAttraction;
         // Constraints at feature
         List<pointConstraint> patchConstraints;
+
+        // Feature classification of the last morph iteration, per mesh
+        // point, for the smoother after snapping: the number of constraints
+        // snappy put on the point (2: attracted to a feature edge, 3: to a
+        // feature point; 0/1 otherwise; -1: not on a snapped patch). Registered on the mesh, so that it
+        // is mapped through face splitting and the smoother finds it
+        // (newSmoothSolver: useSnappyFeatures). Never written.
+        autoPtr<pointScalarField> snapFeatureConstraintPtr;
+        if (smoothAfterSnap && doFeatures)
+        {
+            snapFeatureConstraintPtr.reset
+            (
+                new pointScalarField
+                (
+                    IOobject
+                    (
+                        "snappyFeatureConstraint",
+                        mesh.time().timeName(),
+                        mesh,
+                        IOobject::NO_READ,
+                        IOobject::NO_WRITE,
+                        true
+                    ),
+                    pointMesh::New(mesh),
+                    dimensionedScalar(dimless, Zero)
+                )
+            );
+        }
 
 
         //- Any faces to split
@@ -3513,6 +3554,26 @@ void Foam::snappySnapDriver::doSnap
                     splits,
                     splitPatches
                 );
+
+                if (snapFeatureConstraintPtr)
+                {
+                    scalarField& fc =
+                        snapFeatureConstraintPtr->primitiveFieldRef();
+                    // -1: not a point of the snapped patches (not snapped)
+                    fc = -1;
+                    const labelList& meshPoints = pp.meshPoints();
+                    forAll(meshPoints, i)
+                    {
+                        fc[meshPoints[i]] = patchConstraints[i].first();
+                    }
+                    syncTools::syncPointList
+                    (
+                        mesh,
+                        fc,
+                        maxEqOp<scalar>(),
+                        scalar(-1)
+                    );
+                }
             }
 
             // Check for displacement being outwards.
@@ -3709,8 +3770,10 @@ void Foam::snappySnapDriver::doSnap
         }
 
         // Smoothing of the snapped mesh (smoothStage afterSnap or both).
-        // Boundary points now lie on the surface and on the feature lines,
-        // so the smoother can classify feature edge points (issue 4).
+        // Boundary points now lie on the surface and on the feature lines.
+        // The smoother takes its feature edge and corner points from
+        // snappyFeatureConstraint (filled in the morph iterations above) and
+        // projects them to the eMesh edges (initEdges/targetEdges files).
         // The smoother's displacement goes through scaleMesh: faces that
         // break the meshQualityControls get their displacement scaled back.
         if (smoothAfterSnap)
@@ -3751,16 +3814,50 @@ void Foam::snappySnapDriver::doSnap
             mesh.movePoints(snappedPoints);
             mesh.moving(false);
 
-            motionSmoother& meshMover = meshMoverPtr();
-            const indirectPrimitivePatch& pp = ppPtr();
-            meshMover.correct();
+            // Apply the smoother's displacement through a mesh mover of its
+            // own with fixedValue displacement on every non-coupled patch.
+            // The snap mover has them only on the snapped patches and slip
+            // on the others (e.g. the background mesh's outer boundary):
+            // slip removes the component along the averaged point normal,
+            // which at an edge between two surfaces (normal at 45 degrees)
+            // turns a move along one surface into a move off both. Points
+            // the smoother keeps (frozen, smoothingPatches) have zero
+            // displacement, so fixedValue is right for all of them.
+            labelList smoothPatchIDs(adaptPatchIDs);
+            forAll(mesh.boundaryMesh(), patchi)
+            {
+                const polyPatch& patch = mesh.boundaryMesh()[patchi];
+                if (!patch.coupled() && !isA<emptyPolyPatch>(patch))
+                {
+                    smoothPatchIDs.push_uniq(patchi);
+                }
+            }
 
-            // Patch points through setDisplacement (fixedValue bcs on the
-            // snapped patches), all other points directly.
-            pointField patchDisp(smoothDisp, pp.meshPoints());
+            autoPtr<indirectPrimitivePatch> smoothPPPtr
+            (
+                meshRefinement::makePatch(mesh, smoothPatchIDs)
+            );
+            const indirectPrimitivePatch& smoothPP = smoothPPPtr();
+            motionSmoother meshMover
+            (
+                mesh,
+                smoothPPPtr(),
+                smoothPatchIDs,
+                meshRefinement::makeDisplacementField
+                (
+                    pointMesh::New(mesh),
+                    smoothPatchIDs
+                ),
+                motionDict,
+                dryRun_
+            );
+
+            // Boundary points through setDisplacement (fixedValue bcs), all
+            // other points directly.
+            pointField patchDisp(smoothDisp, smoothPP.meshPoints());
             meshMover.setDisplacement(patchDisp);
 
-            const bitSet isPatchPoint(mesh.nPoints(), pp.meshPoints());
+            const bitSet isPatchPoint(mesh.nPoints(), smoothPP.meshPoints());
             vectorField& dispFld = meshMover.displacement().primitiveFieldRef();
             forAll(dispFld, pointi)
             {
@@ -3784,6 +3881,8 @@ void Foam::snappySnapDriver::doSnap
                     << " mesh quality constraints everywhere." << nl << endl;
             }
             meshMover.correct();
+            // Snap mover: current mesh as its base
+            meshMoverPtr().correct();
             mesh.moving(false);
 
             if (debug & meshRefinement::MESH)

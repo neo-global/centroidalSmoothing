@@ -829,10 +829,20 @@ double edgeCenterEdgeAngleDeg
 {
     const point p0 = newPoints[pointI];
     const vector v1t = newPoints[neighPI1] - p0;
-    const vector v1 = v1t / mag(v1t);
     const vector v2t = newPoints[neighPI2] - p0;
-    const vector v2 = v2t / mag(v2t);
     const vector vCt = faceCenter - p0;
+
+    // LOCAL DEVIATION (centroidalSmoothing, see SYNC.md): a proposed move
+    // can collapse an edge (two new points coincide); upstream then divides
+    // 0/0 (SIGFPE). A degenerate edge counts as angle 0, i.e. too small:
+    // the points are frozen and keep their coordinates.
+    if (mag(v1t) < VSMALL || mag(v2t) < VSMALL || mag(vCt) < VSMALL)
+    {
+        return 0.0;
+    }
+
+    const vector v1 = v1t / mag(v1t);
+    const vector v2 = v2t / mag(v2t);
     const vector vC = vCt / mag(vCt);
 
     const double angleRad = calcEdgeCenterEdgeAngle(v1, vC, v2);
