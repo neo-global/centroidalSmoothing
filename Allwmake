@@ -1,3 +1,4 @@
 wmake newSmoothSolver
+wmake meshOptimizationSolver
 wmake libSnappyHexMeshMod
 wmake snappyHexMeshMod

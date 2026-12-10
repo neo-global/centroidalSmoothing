@@ -1,0 +1,243 @@
+diff --git a/Mesh_smoothing_3/Mesh_smoothing_3.h b/Mesh_smoothing_3/Mesh_smoothing_3.h
+index 60423e8..6b8a2ba 100644
+--- a/Mesh_smoothing_3/Mesh_smoothing_3.h
++++ b/Mesh_smoothing_3/Mesh_smoothing_3.h
+@@ -148,6 +148,18 @@ public:
+     */
+     void clear_locks();
+ 
++    /*!
++        Declares `vertex` as a virtual (dependent) vertex: its position is always the fixed linear
++        combination sum_i w_i x(v_i) of real vertices (e.g. a face centre or a cell centre of a
++        polyhedron, used to decompose it into tetrahedra). The optimizer never moves it directly:
++        it is recomputed from the real vertices before every energy evaluation and its energy
++        gradient is distributed to the real vertices (chain rule). The weights should sum to 1.
++    */
++    void set_virtual_vertex(Vertex_descriptor vertex, std::vector<std::pair<Vertex_descriptor, double>> const &combination) {
++        _user_virtuals[vertex] = combination;
++    }
++    void clear_virtual_vertices() { _user_virtuals.clear(); }
++
+     // QUERIES FOR BOUNDARY PROJECTION    
+     
+     /*!
+@@ -404,6 +416,7 @@ private:
+     BoundaryMesh const &_boundary;
+     EdgeNetwork const &_edge_network;
+     std::vector<std::tuple<Vertex_descriptor, Point_3, double>> _vertex_target_positions;
++    Vertex_descriptor_map<std::vector<std::pair<Vertex_descriptor, double>>> _user_virtuals;
+ 
+     // options
+     bool _verbose = false;
+@@ -439,6 +452,7 @@ private:
+     std::vector<std::array<unsigned, 4>> _tetrahedra;
+     std::vector<std::array<Eigen::Vector3d, 4>> _tetrahedron_refs;
+     std::vector<std::vector<unsigned>> _vert2tet_corner;
++    std::vector<std::pair<unsigned, std::vector<std::pair<unsigned, double>>>> _compressed_virtuals;
+ 
+ 
+     enum QUERY_TYPE {NONE, POINT_QUERY, ELEMENT_QUERY, BATCH_POINT_QUERY, BATCH_ELEMENT_QUERY};
+diff --git a/Mesh_smoothing_3/internal/Mesh_smoothing_3_impl.hpp b/Mesh_smoothing_3/internal/Mesh_smoothing_3_impl.hpp
+index 68f5a35..fc33048 100644
+--- a/Mesh_smoothing_3/internal/Mesh_smoothing_3_impl.hpp
++++ b/Mesh_smoothing_3/internal/Mesh_smoothing_3_impl.hpp
+@@ -210,6 +210,7 @@ void Mesh_smoother<TetrahedralMesh, BoundaryMesh, EdgeNetwork>::clear_internal_d
+     _tetrahedra.clear();
+     _tetrahedron_refs.clear();
+     _vert2tet_corner.clear();
++    _compressed_virtuals.clear();
+ 
+     _bnd_faces.clear();
+     _vert_and_face_corners.clear();
+@@ -245,9 +246,11 @@ void Mesh_smoother<TetrahedralMesh, BoundaryMesh, EdgeNetwork>::create_compress_
+             nb_tet_on_verts.push_back(0);
+             Point_3 coordinates = _mesh.vertex_coordinates(vertex_descriptor);
+             auto iterator = _user_locks.find(vertex_descriptor);
++            bool is_virtual = _user_virtuals.count(vertex_descriptor) != 0;
+             for (unsigned i = 0; i < 3; ++i) {
+                 temp_coordinates_storage.push_back(coordinates[i]);
+-                _compressed_locks.push_back(iterator == _user_locks.end() ? false : (*iterator).second[i]);
++                // virtual vertices are never moved directly by the optimizer
++                _compressed_locks.push_back(is_virtual || (iterator == _user_locks.end() ? false : (*iterator).second[i]));
+             }
+         }
+         return (*res.first).second;
+@@ -258,7 +261,7 @@ void Mesh_smoother<TetrahedralMesh, BoundaryMesh, EdgeNetwork>::create_compress_
+         bool hasUnlocked = false;
+         auto vertex_indices = _mesh.cell_vertices(cell);
+         for (unsigned i = 0; i < 4; ++i) {
+-            if (!is_vert_locked(vertex_indices[i])) {
++            if (!is_vert_locked(vertex_indices[i]) || _user_virtuals.count(vertex_indices[i])) {
+                 hasUnlocked = true;
+                 break;
+             }
+@@ -278,6 +281,19 @@ void Mesh_smoother<TetrahedralMesh, BoundaryMesh, EdgeNetwork>::create_compress_
+         _tetrahedron_refs.push_back(Mesh_smoothing_3_internal::Math_functions::transform_coordinates_to_gradient_base(cell_ref_eigen));
+     }
+ 
++    // virtual vertices: their real vertices must be optimization variables too
++    {
++        for (auto const &[v, combination] : _user_virtuals) {
++            auto it = _vertex_original_to_compressed.find(v);
++            if (it == _vertex_original_to_compressed.end()) continue;
++            std::vector<std::pair<unsigned, double>> compressed;
++            for (auto const &[r, w] : combination) {
++                compressed.push_back({get_compressed_point_id(r), w});
++            }
++            _compressed_virtuals.push_back({it->second, compressed});
++        }
++    }
++
+     _tetrahedra.shrink_to_fit();
+     _tetrahedron_refs.shrink_to_fit();
+     _compressed_coords = Eigen::Map<Eigen::VectorXd>(temp_coordinates_storage.data(), static_cast<Eigen::Index>(temp_coordinates_storage.size()));
+@@ -738,6 +754,7 @@ std::pair<unsigned, unsigned> Mesh_smoother<TetrahedralMesh, BoundaryMesh, EdgeN
+     create_compress_sorted_data();
+     rescale_geometry();
+     Tetrahedral_mesh_smoother smoother(_compressed_coords, _compressed_locks, _tetrahedra, _tetrahedron_refs, _vert2tet_corner);
++    smoother.set_virtual_vertices(_compressed_virtuals);
+ 
+     auto determinants = smoother.get_determinants();
+     auto exact_checks = smoother.get_predicate_is_positive();
+@@ -764,6 +781,7 @@ bool Mesh_smoother<TetrahedralMesh, BoundaryMesh, EdgeNetwork>::run() {
+     create_compress_sorted_data();
+     rescale_geometry();
+     Tetrahedral_mesh_smoother smoother(_compressed_coords, _compressed_locks, _tetrahedra, _tetrahedron_refs, _vert2tet_corner);
++    smoother.set_virtual_vertices(_compressed_virtuals);
+ 
+     initialise_smoother(smoother);
+     bool result = false;
+diff --git a/Mesh_smoothing_3/internal/Tetrahedral_mesh_smoother.h b/Mesh_smoothing_3/internal/Tetrahedral_mesh_smoother.h
+index 40052f2..730605c 100644
+--- a/Mesh_smoothing_3/internal/Tetrahedral_mesh_smoother.h
++++ b/Mesh_smoothing_3/internal/Tetrahedral_mesh_smoother.h
+@@ -76,6 +76,11 @@ public:
+     using Validation_query = std::function<double (Eigen::VectorXd const &coords)>;
+ 
+     void set_validation_query(Validation_query query);
++
++    // virtual (dependent) vertices: position = sum w_i x(v_i) of real vertices, recomputed before every
++    // energy evaluation; their energy gradient goes to the real vertices (chain rule). They must be locked.
++    using Virtual_vertex = std::pair<unsigned, std::vector<std::pair<unsigned, double>>>;
++    void set_virtual_vertices(std::vector<Virtual_vertex> const &virtuals);
+     
+ 
+     unsigned max_lbfgs_iter = 500;
+@@ -223,6 +228,13 @@ private:
+ 
+     void gather_energy_gradient(Eigen::VectorXd &g) const;
+ 
++    std::vector<Virtual_vertex> _virtuals;
++    std::vector<bool> _is_virtual;
++    Eigen::VectorXd _virtual_buffer;
++    void update_virtuals(Eigen::VectorXd &x) const;
++    Eigen::VectorXd const &with_virtuals(Eigen::VectorXd const &x);
++    void distribute_virtual_gradient(Eigen::VectorXd &g) const;
++
+     Validation_query _validation_query = nullptr;
+ private:
+     // untangling / smoothing
+@@ -709,13 +721,62 @@ void Tetrahedral_mesh_smoother<Surface_patch_index, Curve_index>::gather_energy_
+ #pragma omp parallel for
+     for (int iter_v = 0; iter_v < static_cast<int>(_vert2tet_corner.size());++iter_v) {
+         unsigned v = static_cast<unsigned>(iter_v);
++        bool is_virtual = !_virtuals.empty() && _is_virtual[v];
+         for (unsigned d = 0; d < 3; ++d) {
+-            if (_locks[3*v+d]) continue;
++            if (_locks[3*v+d] && !is_virtual) continue;
+             for (unsigned tc : _vert2tet_corner[v]) {
+                 g(3*v+d) += _tet_storage[tc/4].vert_grad[tc%4](d);
+             }
+         }
+     }
++    distribute_virtual_gradient(g);
++}
++
++template<typename Surface_patch_index, typename Curve_index>
++void Tetrahedral_mesh_smoother<Surface_patch_index, Curve_index>::set_virtual_vertices(std::vector<Virtual_vertex> const &virtuals) {
++    _virtuals = virtuals;
++    _is_virtual.assign(nb_vertices(), false);
++    for (auto const &vv : _virtuals) {
++        _is_virtual[vv.first] = true;
++        for (unsigned d = 0; d < 3; ++d) _locks[3*vv.first+d] = true;
++    }
++    if (_virtuals.empty()) return;
++    update_virtuals(_coords);
++    compute_determinants();
++}
++
++template<typename Surface_patch_index, typename Curve_index>
++void Tetrahedral_mesh_smoother<Surface_patch_index, Curve_index>::update_virtuals(Eigen::VectorXd &x) const {
++#pragma omp parallel for
++    for (int iter_v = 0; iter_v < static_cast<int>(_virtuals.size()); ++iter_v) {
++        auto const &vv = _virtuals[static_cast<unsigned>(iter_v)];
++        Eigen::Vector3d p = Eigen::Vector3d::Zero();
++        for (auto const &[r, w] : vv.second) p += w * Math_functions::sub_col_vector(x, r);
++        for (unsigned d = 0; d < 3; ++d) x(3*vv.first+d) = p(d);
++    }
++}
++
++template<typename Surface_patch_index, typename Curve_index>
++Eigen::VectorXd const &Tetrahedral_mesh_smoother<Surface_patch_index, Curve_index>::with_virtuals(Eigen::VectorXd const &x) {
++    if (_virtuals.empty()) return x;
++    _virtual_buffer = x;
++    update_virtuals(_virtual_buffer);
++    return _virtual_buffer;
++}
++
++template<typename Surface_patch_index, typename Curve_index>
++void Tetrahedral_mesh_smoother<Surface_patch_index, Curve_index>::distribute_virtual_gradient(Eigen::VectorXd &g) const {
++    // sequential: several virtual vertices share real vertices
++    for (auto const &vv : _virtuals) {
++        for (unsigned d = 0; d < 3; ++d) {
++            double gv = g(3*vv.first+d);
++            g(3*vv.first+d) = 0.;
++            if (gv == 0.) continue;
++            for (auto const &[r, w] : vv.second) {
++                if (!_locks[3*r+d]) g(3*r+d) += w * gv;
++            }
++        }
++    }
+ }
+ 
+ 
+@@ -1386,9 +1447,10 @@ inline bool Tetrahedral_mesh_smoother<Surface_patch_index, Curve_index>::run_unt
+         Time_log fineLogging("optimization iter " + std::to_string(iter));
+         Function_minimizer opt ([&](Eigen::VectorXd const &x, Eigen::VectorXd &g) -> double {
+             g.setZero();
+-            double f = untangling_energy(x, &g);
+-            f += boundary_energy(x, &g);
+-            f += curves_and_points_energies(x, &g);
++            Eigen::VectorXd const &xv = with_virtuals(x);
++            double f = untangling_energy(xv, &g);
++            f += boundary_energy(xv, &g);
++            f += curves_and_points_energies(xv, &g);
+             return f;
+         });
+         opt._call_back = [&](Eigen::VectorXd const & x, Eigen::VectorXd const & g,double f,double step,unsigned bfgs_iter,unsigned nbEval) {
+@@ -1417,6 +1479,7 @@ inline bool Tetrahedral_mesh_smoother<Surface_patch_index, Curve_index>::run_unt
+         opt._parameters.past = 8;
+         opt._parameters.mem_size = 8;
+         bool opt_res = opt.lbfgs_optimize(_coords);
++        if (!_virtuals.empty()) update_virtuals(_coords);
+         if (!fine_time_logging && verbose) std::cout << " done." << std::endl;
+         if (fine_time_logging) fineLogging.log_total_time();
+         double e = untangling_energy(_coords);
+@@ -1523,7 +1586,8 @@ inline bool Tetrahedral_mesh_smoother<Surface_patch_index, Curve_index>::run_qua
+         Time_log fineLogging("optimization iter " + std::to_string(iter));
+         Function_minimizer opt ([&](Eigen::VectorXd const &x, Eigen::VectorXd &g){
+             g.setZero();
+-            return qis_energy(x, &g) + boundary_energy(x, &g);
++            Eigen::VectorXd const &xv = with_virtuals(x);
++            return qis_energy(xv, &g) + boundary_energy(xv, &g);
+         });
+         opt._call_back = [&](Eigen::VectorXd const & x, Eigen::VectorXd const & g,double f,double step,unsigned bfgs_iter,unsigned nbEval) {
+             bool stop_required = run_callback(STIFFENING, iter, {bfgs_iter, step, nbEval}, &g);
+@@ -1540,6 +1604,7 @@ inline bool Tetrahedral_mesh_smoother<Surface_patch_index, Curve_index>::run_qua
+         opt._parameters.past = 8;
+         opt._parameters.mem_size = 8;
+         bool opt_res = opt.lbfgs_optimize(_coords);
++        if (!_virtuals.empty()) update_virtuals(_coords);
+         if (!fine_time_logging && verbose) std::cout << " done." << std::endl;
+         if (fine_time_logging) fineLogging.log_total_time();
+         double e = qis_energy(_coords);
