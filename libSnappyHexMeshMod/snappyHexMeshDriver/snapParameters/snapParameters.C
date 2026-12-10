@@ -70,7 +70,7 @@ Foam::snapParameters::snapParameters(const dictionary& dict, const bool dryRun)
     baffleFeaturePoints_(dict.getOrDefault("baffleFeaturePoints", false)),
     castellatedAttraction_
     (
-        dict.getOrDefault("castellatedAttraction", false)
+        dict.getOrDefault("castellatedAttraction", true)
     ),
     castellatedAttractionPoints_
     (

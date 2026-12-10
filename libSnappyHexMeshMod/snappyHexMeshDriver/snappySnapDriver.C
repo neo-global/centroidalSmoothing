@@ -2763,7 +2763,17 @@ void Foam::snappySnapDriver::doSnap
         castellatedAttractionPoints_ =
             snapParams.castellatedAttractionPoints();
         Info<< "Feature attraction by the castellated point positions"
-            << endl;
+            << " (snapControls castellatedAttraction)" << endl;
+        const scalar maxBndSkew =
+            motionDict.getOrDefault<scalar>("maxBoundarySkewness", -1);
+        if (maxBndSkew > 4)
+        {
+            WarningInFunction
+                << "castellatedAttraction with maxBoundarySkewness "
+                << maxBndSkew << " (> 4): snapping can leave boundary faces"
+                << " that checkMesh reports as highly skewed (it uses 4);"
+                << " set maxBoundarySkewness 4 or lower" << endl;
+        }
     }
     else
     {
