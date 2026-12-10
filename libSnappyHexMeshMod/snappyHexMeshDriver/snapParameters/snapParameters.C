@@ -76,6 +76,7 @@ Foam::snapParameters::snapParameters(const dictionary& dict, const bool dryRun)
     (
         dict.getOrDefault("castellatedAttractionPoints", true)
     ),
+    planarSplitFaces_(dict.getOrDefault("planarSplitFaces", false)),
     releasePoints_(dict.getOrDefault("releasePoints", false)),
     stringFeatures_(dict.getOrDefault("stringFeatures", true)),
     avoidDiagonal_(dict.getOrDefault("avoidDiagonal", false)),

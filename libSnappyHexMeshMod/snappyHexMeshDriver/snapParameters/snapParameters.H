@@ -88,6 +88,11 @@ class snapParameters
         //- castellatedAttraction also for the feature points (corners)
         const Switch castellatedAttractionPoints_;
 
+        //- centroidalSmoothing: in the displacement smoothing the hanging
+        //  points of split faces follow their coarse edge/face (average of
+        //  its points), so split faces stay flat
+        const Switch planarSplitFaces_;
+
         const Switch releasePoints_;
 
         const Switch stringFeatures_;
@@ -222,6 +227,11 @@ public:
                 Switch castellatedAttractionPoints() const
                 {
                     return castellatedAttractionPoints_;
+                }
+
+                Switch planarSplitFaces() const
+                {
+                    return planarSplitFaces_;
                 }
 
                 Switch releasePoints() const

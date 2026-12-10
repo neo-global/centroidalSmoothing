@@ -2156,6 +2156,93 @@ void Foam::snappySnapDriver::smoothDisplacement
     // Get displacement field
     pointVectorField& disp = meshMover.displacement();
 
+    // centroidalSmoothing (planarSplitFaces): the hanging points of split
+    // faces (a point of a cell with a higher level than the cell) follow
+    // their coarse edge or face. The Laplacian gives them the average of
+    // their edge neighbours, fine cells included, so they leave the coarse
+    // face and it folds (concave cells at refinement interfaces).
+    //   mid-edge point: its two edge neighbours that are corners of the
+    //                   coarse cell (point level <= cell level)
+    //   mid-face point: no such neighbour; its edge neighbours that are
+    //                   mid-edge points of the same coarse cell
+    // Boundary (patch) points keep the snap displacement.
+    List<labelPair> midEdge;
+    List<FixedList<label, 4>> midFace;
+    // Points of the mid-edge and mid-face lists (in the same order)
+    DynamicList<label> midEdgePt, midFacePt;
+    if (snapParams.planarSplitFaces())
+    {
+        const labelList& cellLevel = meshRefiner_.meshCutter().cellLevel();
+        const labelList& pointLevel = meshRefiner_.meshCutter().pointLevel();
+        const labelListList& pointCells = mesh.pointCells();
+        const labelListList& pointPoints = mesh.pointPoints();
+        const labelListList& cellPoints = mesh.cellPoints();
+        bitSet onPatch(mesh.nPoints());
+        for (const polyPatch& patch : mesh.boundaryMesh())
+        {
+            if (!patch.coupled())
+            {
+                onPatch.set(patch.meshPoints());
+            }
+        }
+        DynamicList<labelPair> me;
+        DynamicList<FixedList<label, 4>> mf;
+        forAll(pointCells, pointi)
+        {
+            if (onPatch.test(pointi))
+            {
+                continue;
+            }
+            for (const label celli : pointCells[pointi])
+            {
+                const label L = cellLevel[celli];
+                if (pointLevel[pointi] <= L)
+                {
+                    continue;
+                }
+                const labelList& cp = cellPoints[celli];
+                DynamicList<label> corners, mids;
+                for (const label nbr : pointPoints[pointi])
+                {
+                    if (cp.found(nbr))
+                    {
+                        if (pointLevel[nbr] <= L)
+                        {
+                            corners.append(nbr);
+                        }
+                        else if (pointLevel[nbr] == pointLevel[pointi])
+                        {
+                            mids.append(nbr);
+                        }
+                    }
+                }
+                if (corners.size() == 2)
+                {
+                    me.append(labelPair(corners[0], corners[1]));
+                    midEdgePt.append(pointi);
+                    break;
+                }
+                else if (corners.empty() && mids.size() == 4)
+                {
+                    mf.append
+                    (
+                        FixedList<label, 4>({mids[0], mids[1], mids[2], mids[3]})
+                    );
+                    midFacePt.append(pointi);
+                    break;
+                }
+            }
+        }
+        midEdge = me;
+        midFace = mf;
+        Info<< "planarSplitFaces: "
+            << returnReduce(midEdge.size(), sumOp<label>())
+            << " mid-edge and "
+            << returnReduce(midFace.size(), sumOp<label>())
+            << " mid-face hanging points follow their coarse edge/face"
+            << endl;
+    }
+
     for (label iter = 0; iter < snapParams.nSmoothDispl(); iter++)
     {
         if ((iter % 10) == 0)
@@ -2164,6 +2251,30 @@ void Foam::snappySnapDriver::smoothDisplacement
         }
         pointVectorField oldDisp(disp);
         meshMover.smooth(oldDisp, edgeGamma, disp);
+
+        if (snapParams.planarSplitFaces())
+        {
+            vectorField& d = disp.primitiveFieldRef();
+            forAll(midEdgePt, i)
+            {
+                d[midEdgePt[i]] =
+                    0.5*(d[midEdge[i].first()] + d[midEdge[i].second()]);
+            }
+            forAll(midFacePt, i)
+            {
+                const FixedList<label, 4>& m = midFace[i];
+                d[midFacePt[i]] = 0.25*(d[m[0]] + d[m[1]] + d[m[2]] + d[m[3]]);
+            }
+            // Same value on all processors sharing a point
+            syncTools::syncPointList
+            (
+                mesh,
+                d,
+                maxMagSqrEqOp<vector>(),
+                vector::zero
+            );
+            disp.correctBoundaryConditions();
+        }
     }
     Info<< "Displacement smoothed in = "
         << mesh.time().cpuTimeIncrement() << " s\n" << nl << endl;
