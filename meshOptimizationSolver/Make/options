@@ -1,0 +1,24 @@
+/* Mesh_smoothing_3 (external/, header only) needs Eigen 3.3+ and uses OpenMP.
+   Its own directories are listed so that wmkdep tracks the vendored headers. */
+EIGEN_INC = /usr/include/eigen3
+
+EXE_INC = \
+    -std=c++20 \
+    $(COMP_OPENMP) \
+    -Iexternal \
+    -Iexternal/Mesh_smoothing_3 \
+    -Iexternal/Mesh_smoothing_3/internal \
+    -Iexternal/Mesh_smoothing_3/internal/utils \
+    -Iexternal/Mesh_smoothing_3/internal/predicates \
+    -isystem $(EIGEN_INC) \
+    -I$(LIB_SRC)/finiteVolume/lnInclude \
+    -I$(LIB_SRC)/dynamicMesh/lnInclude \
+    -I$(LIB_SRC)/meshTools/lnInclude \
+    -I$(LIB_SRC)/surfMesh/lnInclude
+
+LIB_LIBS = \
+    $(LINK_OPENMP) \
+    -lfiniteVolume \
+    -ldynamicMesh \
+    -lmeshTools \
+    -lsurfMesh

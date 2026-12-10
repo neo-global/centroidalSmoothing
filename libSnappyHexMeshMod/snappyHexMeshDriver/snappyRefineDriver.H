@@ -162,6 +162,25 @@ class snappyRefineDriver
             const label maxIter
         );
 
+        //- centroidalSmoothing: refine the cells around pinches (kept
+        //  cells touching only at a point or an edge)
+        label pinchRefine
+        (
+            const refinementParameters& refineParams,
+            const label maxIter
+        );
+
+        //- centroidalSmoothing: after the split, refine the kept cells with
+        //  a small determinant (internal faces in fewer than 3 directions)
+        label determinantRefine
+        (
+            const refinementParameters& refineParams,
+            const label maxIter
+        );
+
+        //- Highest level of the clean-up refinements
+        label maxCleanupLevel(const refinementParameters&) const;
+
         //- Refine cells with opposite faces with differing refinement level
         label refinementInterfaceRefine
         (

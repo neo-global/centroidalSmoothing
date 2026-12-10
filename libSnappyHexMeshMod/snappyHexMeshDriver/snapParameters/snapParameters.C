@@ -68,6 +68,15 @@ Foam::snapParameters::snapParameters(const dictionary& dict, const bool dryRun)
     ),
     detectBaffles_(dict.getOrDefault("detectBaffles", true)),
     baffleFeaturePoints_(dict.getOrDefault("baffleFeaturePoints", false)),
+    castellatedAttraction_
+    (
+        dict.getOrDefault("castellatedAttraction", true)
+    ),
+    castellatedAttractionPoints_
+    (
+        dict.getOrDefault("castellatedAttractionPoints", true)
+    ),
+    planarSplitFaces_(dict.getOrDefault("planarSplitFaces", false)),
     releasePoints_(dict.getOrDefault("releasePoints", false)),
     stringFeatures_(dict.getOrDefault("stringFeatures", true)),
     avoidDiagonal_(dict.getOrDefault("avoidDiagonal", false)),

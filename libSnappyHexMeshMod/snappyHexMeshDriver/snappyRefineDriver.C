@@ -49,6 +49,7 @@ License
 #include "snappyVoxelMeshDriver.H"
 #include "regionSplit.H"
 #include "removeCells.H"
+#include "primitiveMeshTools.H"
 #include "addPatchCellLayer.H"
 
 // * * * * * * * * * * * * * * Static Data Members * * * * * * * * * * * * * //
@@ -1153,6 +1154,217 @@ Foam::label Foam::snappyRefineDriver::danglingCellRefine
                 refineParams.maxCellUnbalance()
             );
         }
+    }
+    return iter;
+}
+
+
+// centroidalSmoothing (not in upstream snappyHexMesh, see SYNC.md): refine the
+// cells around pinches of the cells that will be kept, before the mesh is
+// split. Smaller cells resolve the gap or the corner; what is left is filled
+// in baffleAndSplitMesh (fillPinches).
+Foam::label Foam::snappyRefineDriver::pinchRefine
+(
+    const refinementParameters& refineParams,
+    const label maxIter
+)
+{
+    if (dryRun_ || maxIter <= 0 || refineParams.minRefineCells() == -1)
+    {
+        return 0;
+    }
+
+    const fvMesh& mesh = meshRefiner_.mesh();
+
+    label iter;
+    for (iter = 0; iter < maxIter; iter++)
+    {
+        Info<< nl
+            << "Pinch refinement iteration " << iter << nl
+            << "----------------------------" << nl
+            << endl;
+
+        // Faces cut by a surface separate the cells (the baffles to come)
+        const labelList& surfIndex = meshRefiner_.surfaceIndex();
+        boolList blocked(mesh.nFaces(), false);
+        forAll(surfIndex, facei)
+        {
+            blocked[facei] = (surfIndex[facei] != -1);
+        }
+        const boolList keep
+        (
+            meshRefiner_.keptCells(refineParams.locationsInMesh(), blocked)
+        );
+        const labelList pinches
+        (
+            meshRefinement::findPinchPoints(mesh, keep, blocked)
+        );
+
+        // All cells around a pinch point, kept or not
+        const labelList& cellLevel = meshRefiner_.meshCutter().cellLevel();
+        const labelListList& pointCells = mesh.pointCells();
+        labelHashSet candidates;
+        for (const label pointi : pinches)
+        {
+            for (const label celli : pointCells[pointi])
+            {
+                candidates.insert(celli);
+            }
+        }
+        const label maxLevel = maxCleanupLevel(refineParams);
+        DynamicList<label> candidateCells(candidates.size());
+        for (const label celli : candidates)
+        {
+            if (cellLevel[celli] < maxLevel)
+            {
+                candidateCells.append(celli);
+            }
+        }
+
+        Info<< "Pinch points : "
+            << returnReduce(pinches.size(), sumOp<label>()) << endl;
+
+        labelList cellsToRefine
+        (
+            meshRefiner_.meshCutter().consistentRefinement
+            (
+                candidateCells,
+                true
+            )
+        );
+
+        const label nCellsToRefine =
+            returnReduce(cellsToRefine.size(), sumOp<label>());
+
+        Info<< "Selected for refinement : " << nCellsToRefine
+            << " cells (out of " << mesh.globalData().nTotalCells()
+            << ')' << endl;
+
+        if (nCellsToRefine == 0)
+        {
+            break;
+        }
+
+        meshRefiner_.refineAndBalance
+        (
+            "pinch refinement iteration " + name(iter),
+            decomposer_,
+            distributor_,
+            cellsToRefine,
+            refineParams.maxLoadUnbalance(),
+            refineParams.maxCellUnbalance()
+        );
+    }
+    return iter;
+}
+
+
+Foam::label Foam::snappyRefineDriver::maxCleanupLevel
+(
+    const refinementParameters& refineParams
+) const
+{
+    return
+    (
+        refineParams.maxCleanupLevel() >= 0
+      ? refineParams.maxCleanupLevel()
+      : max(meshRefiner_.surfaces().maxLevel()) + 1
+    );
+}
+
+
+// centroidalSmoothing (not in upstream snappyHexMesh, see SYNC.md): after the
+// mesh is split, refine the kept cells whose determinant (from internal and
+// coupled faces, as checkMesh) is small: a hex in a corner of the geometry with
+// internal faces in only two directions has determinant 0 wherever its points
+// go. Each of the 8 children shares a face with a sibling in each direction;
+// nothing is removed afterwards, and unrefined neighbours only gain internal
+// faces, so this cannot create new such cells. Before the split (pinchRefine)
+// children in the solid are removed and the configuration comes back.
+Foam::label Foam::snappyRefineDriver::determinantRefine
+(
+    const refinementParameters& refineParams,
+    const label maxIter
+)
+{
+    if (dryRun_ || maxIter <= 0 || refineParams.minRefineCells() == -1)
+    {
+        return 0;
+    }
+
+    const fvMesh& mesh = meshRefiner_.mesh();
+    const label maxLevel = maxCleanupLevel(refineParams);
+
+    label iter;
+    for (iter = 0; iter < maxIter; iter++)
+    {
+        Info<< nl
+            << "Determinant refinement iteration " << iter << nl
+            << "----------------------------------" << nl
+            << endl;
+
+        const scalarField det
+        (
+            primitiveMeshTools::cellDeterminant
+            (
+                mesh,
+                mesh.geometricD(),
+                mesh.faceAreas(),
+                syncTools::getInternalOrCoupledFaces(mesh)
+            )
+        );
+
+        const labelList& cellLevel = meshRefiner_.meshCutter().cellLevel();
+        DynamicList<label> candidateCells;
+        label nSmall = 0;
+        forAll(det, celli)
+        {
+            if (det[celli] < refineParams.minDetRefine())
+            {
+                ++nSmall;
+                if (cellLevel[celli] < maxLevel)
+                {
+                    candidateCells.append(celli);
+                }
+            }
+        }
+
+        Info<< "Cells with determinant < " << refineParams.minDetRefine()
+            << " : " << returnReduce(nSmall, sumOp<label>())
+            << " (below level " << maxLevel << ": "
+            << returnReduce(candidateCells.size(), sumOp<label>()) << ')'
+            << endl;
+
+        labelList cellsToRefine
+        (
+            meshRefiner_.meshCutter().consistentRefinement
+            (
+                candidateCells,
+                true
+            )
+        );
+
+        const label nCellsToRefine =
+            returnReduce(cellsToRefine.size(), sumOp<label>());
+
+        Info<< "Selected for refinement : " << nCellsToRefine
+            << " cells (out of " << mesh.globalData().nTotalCells()
+            << ')' << endl;
+
+        if (nCellsToRefine == 0)
+        {
+            break;
+        }
+
+        meshRefiner_.refineAndBalance
+        (
+            "determinant refinement iteration " + name(iter),
+            decomposer_,
+            distributor_,
+            cellsToRefine,
+            refineParams.maxLoadUnbalance(),
+            refineParams.maxCellUnbalance()
+        );
     }
     return iter;
 }
@@ -2994,6 +3206,10 @@ void Foam::snappyRefineDriver::splitAndMergeBaffles
         const_cast<Time&>(mesh.time())++;
     }
 
+    // centroidalSmoothing: refine the kept cells with a small determinant
+    // (before the points are duplicated: plain hexes)
+    determinantRefine(refineParams, refineParams.nDetRefine());
+
     // Duplicate points on baffles that are on more than one cell
     // region. This will help snapping pull them to separate surfaces.
     meshRefiner_.dupNonManifoldPoints();
@@ -3667,6 +3883,11 @@ void Foam::snappyRefineDriver::doRefine
         directionalSmooth(refineParams);
     }
 
+
+    // centroidalSmoothing: refine around pinches, fill the rest when
+    // splitting
+    pinchRefine(refineParams, refineParams.nPinchRefine());
+    meshRefiner_.setFillPinches(refineParams.fillPinches());
 
     // Introduce baffles at surface intersections. Remove sections unreachable
     // from keepPoint.

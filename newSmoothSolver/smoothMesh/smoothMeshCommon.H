@@ -17,7 +17,7 @@ Description
 #define ZERO 0.0
 
 // General safety factors or tolerances
-#define REL_TOL 1e-4
+#define REL_TOL 1e-3
 #define ABS_TOL 1e-6
 
 // Boolean for developer mode. Set to false to use bleeding edge
@@ -31,5 +31,88 @@ Description
 // c++filt -t N4Foam4faceE
 
 // #include "smoothMeshCommon.C"
+
+using namespace Foam;
+
+// Macro for calling syncPointList
+
+#define syncPL(argList, argEqOp, argNullValue)  \
+syncTools::syncPointList                        \
+(                                               \
+    mesh,                                       \
+    argList,                                    \
+    argEqOp,                                    \
+    argNullValue                                \
+);
+
+
+// Help function to count number of true values in boolList
+
+int countTrues
+(
+    const boolList& bList
+)
+{
+    int n = 0;
+
+    forAll (bList, i)
+    {
+        if (bList[i] == true)
+        {
+            ++n;
+        }
+    }
+
+    return n;
+}
+
+
+// Help function to count and combine number of trues in boolList
+// across processors
+
+int countAndReduceTrues
+(
+    const boolList& bList
+)
+{
+    int n = countTrues(bList);
+    return returnReduce(n, sumOp<label>());
+}
+
+
+// Help function to export boolList representing a point property
+// as a pointField for e.g. visualization in Paraview
+
+int writeBoolListAsPointField
+(
+    const fvMesh& mesh,
+    const Time& runTime,
+    const boolList& bList,
+    const string fileName
+)
+{
+    pointScalarField tempPointFieldIO
+    (
+        IOobject
+        (
+            fileName,
+            runTime.name(),
+            mesh,
+            IOobject::NO_READ,
+            IOobject::AUTO_WRITE
+        ),
+        pointMesh::New(mesh),
+        dimensionedScalar(dimless, 0)
+    );
+
+    forAll (mesh.points(), pointI)
+    {
+        tempPointFieldIO[pointI] = bList[pointI];
+    }
+
+    tempPointFieldIO.write();
+
+    return 0;
+}
 
 #endif

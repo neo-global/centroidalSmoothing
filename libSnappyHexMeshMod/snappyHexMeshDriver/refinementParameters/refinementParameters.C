@@ -101,7 +101,12 @@ Foam::refinementParameters::refinementParameters
     balanceAtEnd_
     (
         dict.getOrDefault("balanceAtEnd", false)
-    )
+    ),
+    nPinchRefine_(dict.getOrDefault<label>("nPinchRefine", 0)),
+    maxCleanupLevel_(dict.getOrDefault<label>("maxCleanupLevel", -1)),
+    nDetRefine_(dict.getOrDefault<label>("nDetRefine", 0)),
+    minDetRefine_(dict.getOrDefault<scalar>("minDetRefine", 1e-3)),
+    fillPinches_(dict.getOrDefault<bool>("fillPinches", true))
     //dryRun_(dryRun)
 {
     point locationInMesh;
