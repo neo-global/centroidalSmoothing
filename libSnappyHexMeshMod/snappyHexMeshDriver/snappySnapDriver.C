@@ -2754,6 +2754,22 @@ void Foam::snappySnapDriver::doSnap
     }
 
 
+    // centroidalSmoothing: positions of the castellated mesh, for
+    // castellatedAttraction (no topology change until the merges after
+    // snapping)
+    if (snapParams.castellatedAttraction())
+    {
+        castellatedPoints_ = mesh.points();
+        castellatedAttractionPoints_ =
+            snapParams.castellatedAttractionPoints();
+        Info<< "Feature attraction by the castellated point positions"
+            << endl;
+    }
+    else
+    {
+        castellatedPoints_.clear();
+    }
+
     bool doFeatures = false;
     label nFeatIter = 1;
     if (snapParams.nFeatureSnap() > 0)

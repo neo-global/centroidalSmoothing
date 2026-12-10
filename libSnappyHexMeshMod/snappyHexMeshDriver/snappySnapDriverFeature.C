@@ -3452,14 +3452,117 @@ void Foam::snappySnapDriver::reverseAttractMeshPoints
     }
 
 
+    // centroidalSmoothing (castellatedAttraction): pick the mesh point by
+    // its castellated position. At a convex edge it is a convex step of the
+    // staircase (3 cells around the edge per layer); after the patch
+    // smoothing and projection a flat point (2 cells) can be the nearest,
+    // and one of its cells then wraps the edge (concave cells). The
+    // attraction is from the current position.
+    const bool useCastellated =
+    (
+        castellatedPoints_.size() == meshRefiner_.mesh().nPoints()
+    );
+    const pointField searchPoints
+    (
+        useCastellated
+      ? pointField(castellatedPoints_, pp.meshPoints())
+      : ppLocalPoints
+    );
+    if (useCastellated)
+    {
+        // Search domain of the castellated positions
+        treeBoundBox bbC(searchPoints);
+        Random rndGen(65431);
+        bbC.inflate(rndGen, 1e-4, ROOTVSMALL);
+        bb = bbC;
+    }
+    // Distance (in the search positions) of the attraction of each point
+    scalarField attractDist(pp.nPoints(), GREAT);
+
     indexedOctree<treeDataPoint> ppTree
     (
-        treeDataPoint(ppLocalPoints, attractPoints),
+        treeDataPoint(searchPoints, attractPoints),
         bb,                             // overall search domain
         8,                              // maxLevel
         10,                             // leafsize
         3.0                             // duplicity
     );
+
+    // The current positions (upstream), for the castellated choice of a
+    // point that has moved beyond its snap distance from the feature
+    autoPtr<indexedOctree<treeDataPoint>> ppTreeCurrent;
+    if (useCastellated)
+    {
+        treeBoundBox bbP(ppLocalPoints);
+        Random rndGen(65431);
+        bbP.inflate(rndGen, 1e-4, ROOTVSMALL);
+        ppTreeCurrent.reset
+        (
+            new indexedOctree<treeDataPoint>
+            (
+                treeDataPoint(ppLocalPoints, attractPoints),
+                bbP,
+                8,
+                10,
+                3.0
+            )
+        );
+    }
+    label nCastellatedChoice = 0, nFallback = 0;
+
+    // Nearest attract point to a feature point: by the castellated position
+    // if that point is within its snap distance now, else by the current
+    // position. Returns the pp point (-1: none) and the distance used.
+    auto nearestAttractPoint =
+    [&](const point& featPt, scalar& d, const bool castellated) -> label
+    {
+        if (useCastellated && !castellated)
+        {
+            // Upstream choice, by the current position
+            pointIndexHit cur =
+                ppTreeCurrent().findNearest(featPt, sqr(GREAT));
+            if (!cur.hit())
+            {
+                return -1;
+            }
+            const label pointi =
+                ppTreeCurrent().shapes().objectIndex(cur.index());
+            d = magSqr(featPt - ppLocalPoints[pointi]);
+            return pointi;
+        }
+        pointIndexHit nearInfo = ppTree.findNearest(featPt, sqr(GREAT));
+        if (!nearInfo.hit())
+        {
+            return -1;
+        }
+        label pointi = ppTree.shapes().objectIndex(nearInfo.index());
+        d = magSqr(featPt - ppTree.shapes()[nearInfo.index()]);
+        if (useCastellated)
+        {
+            if
+            (
+                magSqr(featPt - ppLocalPoints[pointi])
+             <= sqr(snapDist[pointi])
+            )
+            {
+                ++nCastellatedChoice;
+            }
+            else
+            {
+                ++nFallback;
+                pointIndexHit cur =
+                    ppTreeCurrent().findNearest(featPt, sqr(GREAT));
+                if (!cur.hit())
+                {
+                    return -1;
+                }
+                pointi = ppTreeCurrent().shapes().objectIndex(cur.index());
+                // (castellated distance of the fallback point: comparable)
+                d = magSqr(featPt - searchPoints[pointi]);
+            }
+        }
+        return pointi;
+    };
 
     // Per mesh point the point on nearest feature edge.
     patchAttraction.setSize(pp.nPoints());
@@ -3480,33 +3583,24 @@ void Foam::snappySnapDriver::reverseAttractMeshPoints
             {
                 // Find nearest pp point
                 const point& featPt = attr[i];
-                pointIndexHit nearInfo = ppTree.findNearest
-                (
-                    featPt,
-                    sqr(GREAT)
-                );
+                scalar d = GREAT;
+                const label pointi = nearestAttractPoint(featPt, d, true);
 
-                if (nearInfo.hit())
+                if (pointi != -1)
                 {
-                    label pointi =
-                        ppTree.shapes().objectIndex(nearInfo.index());
-
-                    const point attraction
-                    (
-                        featPt
-                      - ppTree.shapes()[nearInfo.index()]
-                    );
+                    const point attraction(featPt - ppLocalPoints[pointi]);
 
                     // Check if this point is already being attracted. If so
                     // override it only if nearer.
                     if
                     (
                         patchConstraints[pointi].first() <= 1
-                     || magSqr(attraction) < magSqr(patchAttraction[pointi])
+                     || d < attractDist[pointi]
                     )
                     {
                         patchAttraction[pointi] = attraction;
                         patchConstraints[pointi] = edgeConstr[featEdgei][i];
+                        attractDist[pointi] = d;
                     }
                 }
                 else
@@ -3554,53 +3648,51 @@ void Foam::snappySnapDriver::reverseAttractMeshPoints
                 const point& featPt = features[feati].points()[featPointi];
 
                 // Find nearest pp point
-                pointIndexHit nearInfo = ppTree.findNearest
+                scalar d = GREAT;
+                const label pointi = nearestAttractPoint
                 (
                     featPt,
-                    sqr(GREAT)
+                    d,
+                    castellatedAttractionPoints_
                 );
 
-                if (nearInfo.hit())
+                if (pointi != -1)
                 {
-                    label pointi =
-                        ppTree.shapes().objectIndex(nearInfo.index());
-
-                    const point attraction
-                    (
-                        featPt
-                      - ppTree.shapes()[nearInfo.index()]
-                    );
+                    const point attraction(featPt - ppLocalPoints[pointi]);
 
                     // - already attracted to feature edge : point always wins
                     // - already attracted to feature point: nearest wins
 
-                    if (patchConstraints[pointi].first() <= 1)
+                    if (patchConstraints[pointi].first() <= 2)
                     {
                         patchAttraction[pointi] = attraction;
                         patchConstraints[pointi] = pointConstr[featPointi];
-                    }
-                    else if (patchConstraints[pointi].first() == 2)
-                    {
-                        patchAttraction[pointi] = attraction;
-                        patchConstraints[pointi] = pointConstr[featPointi];
+                        attractDist[pointi] = d;
                     }
                     else if (patchConstraints[pointi].first() == 3)
                     {
                         // Only if nearer
-                        if
-                        (
-                            magSqr(attraction)
-                          < magSqr(patchAttraction[pointi])
-                        )
+                        if (d < attractDist[pointi])
                         {
                             patchAttraction[pointi] = attraction;
                             patchConstraints[pointi] =
                                 pointConstr[featPointi];
+                            attractDist[pointi] = d;
                         }
                     }
                 }
             }
         }
+    }
+
+    if (useCastellated)
+    {
+        Info<< "Castellated attraction: "
+            << returnReduce(nCastellatedChoice, sumOp<label>())
+            << " attractions by the castellated position, "
+            << returnReduce(nFallback, sumOp<label>())
+            << " by the current one (castellated choice beyond its snap"
+            << " distance)" << endl;
     }
 }
 

@@ -80,6 +80,14 @@ class snapParameters
 
         const Switch baffleFeaturePoints_;
 
+        //- centroidalSmoothing: a feature edge/point attracts the mesh point
+        //  nearest to it in the castellated mesh (not at its current
+        //  position)
+        const Switch castellatedAttraction_;
+
+        //- castellatedAttraction also for the feature points (corners)
+        const Switch castellatedAttractionPoints_;
+
         const Switch releasePoints_;
 
         const Switch stringFeatures_;
@@ -204,6 +212,16 @@ public:
                 Switch baffleFeaturePoints() const
                 {
                     return baffleFeaturePoints_;
+                }
+
+                Switch castellatedAttraction() const
+                {
+                    return castellatedAttraction_;
+                }
+
+                Switch castellatedAttractionPoints() const
+                {
+                    return castellatedAttractionPoints_;
                 }
 
                 Switch releasePoints() const

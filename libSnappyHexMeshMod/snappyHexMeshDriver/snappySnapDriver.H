@@ -77,6 +77,13 @@ class snappySnapDriver
         //- Are we operating in test mode?
         const bool dryRun_;
 
+        //- centroidalSmoothing: mesh points at the start of snapping
+        //  (castellatedAttraction; empty: attract by the current position)
+        mutable pointField castellatedPoints_;
+
+        //- castellatedAttraction also for the feature points
+        mutable bool castellatedAttractionPoints_ = true;
+
 
     // Private Member Functions
 
