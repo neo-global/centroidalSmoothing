@@ -745,6 +745,9 @@ void Mesh_smoother<TetrahedralMesh, BoundaryMesh, EdgeNetwork>::initialise_smoot
     smoother.min_valid_edge_size = _min_valid_edge_size / _scale;
     smoother.boundary_weight = _boundary_weight;
     smoother.max_lbfgs_iter = _max_number_of_lbfgs_iteration; // LOCAL DEVIATION (centroidalSmoothing)
+    smoother.min_iter = _min_number_of_iteration;             // LOCAL DEVIATION (centroidalSmoothing)
+    smoother.lbfgs_delta = _lbfgs_delta;                      // LOCAL DEVIATION (centroidalSmoothing)
+    smoother.lbfgs_g_epsilon = _lbfgs_g_epsilon;              // LOCAL DEVIATION (centroidalSmoothing)
     smoother.fine_time_logging = _verbose && _tetrahedra.size() > 15'000'000; // todo: add a number of core specific threshold here
 }
 

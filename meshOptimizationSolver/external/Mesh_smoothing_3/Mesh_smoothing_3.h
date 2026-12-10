@@ -119,6 +119,13 @@ public:
     */
     void set_max_number_of_lbfgs_iteration(unsigned number_of_iterations) { _max_number_of_lbfgs_iteration = number_of_iterations; }
 
+    /*!
+        LOCAL DEVIATION (centroidalSmoothing): minimum number of high level iterations
+        before the convergence stop, and L-BFGS stop tolerances (<= 0: LBFGS-Lite defaults)
+    */
+    void set_min_number_of_iteration(unsigned n) { _min_number_of_iteration = n; }
+    void set_lbfgs_tolerances(double delta, double g_epsilon) { _lbfgs_delta = delta; _lbfgs_g_epsilon = g_epsilon; }
+
     // todo: locks are relatively inefficient because they use a map. Should it be improved?
 
 
@@ -432,6 +439,9 @@ private:
 
     unsigned _max_number_of_iteration = 1000;
     unsigned _max_number_of_lbfgs_iteration = 500;
+    unsigned _min_number_of_iteration = 0;   // LOCAL DEVIATION
+    double _lbfgs_delta = -1.;               // LOCAL DEVIATION
+    double _lbfgs_g_epsilon = -1.;           // LOCAL DEVIATION
     double _min_valid_edge_size = 1e-6;
     double _boundary_weight = 1.;
 

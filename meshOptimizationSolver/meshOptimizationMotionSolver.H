@@ -56,7 +56,14 @@ Description
     and the displacement around each face in error that was not before is
     halved until none is left (as the rollback of salome-octree-mesher).
 
-    Processor and other coupled patch points are not moved.
+    Parallel, parallelMode seams (default): every processor smooths its own
+    part with its processor boundary points frozen (nThreads, default the
+    cores shared by the ranks), then the cells within seamLayers layers of
+    the processor boundaries are smoothed again with the problem gathered on
+    the master. parallelMode gather: the whole problem (points shared by
+    processors merged) solved on the master, as in serial. Gathered passes
+    use nThreads (default: all cores) on the master, the other ranks wait
+    sleeping. Points of other coupled patches (cyclic) are not moved.
 
 Usage
     In snapControls of snappyHexMeshDict (library libmeshOptimizationSolver.so
@@ -67,6 +74,10 @@ Usage
     {
         maxIter             100;        // outer (Newton-like) iterations; 0: none
         maxLbfgsIter        500;        // L-BFGS iterations per outer one
+        minIter             0;          // outer iterations before the
+                                        // convergence stop (more smoothing)
+        lbfgsDelta          1e-6;       // L-BFGS stop: relative decrease
+        lbfgsGEpsilon       1e-5;       // L-BFGS stop: relative gradient
         optimizationMode    untangling; // untangling | maxMinQuality
         cellDecomposition   polyhedral; // polyhedral | mixed
         polyReference       input;      // input | regular  (in-plane target)
@@ -87,10 +98,25 @@ Usage
         verbose             false;      // log of Mesh_smoothing_3
         qualityGuard        true;       // halve the displacement around
                                         // faces made wrong (see below)
+        guardFaceTets       true;       // the guard also checks the face
+                                        // tets as checkMesh does (edge,
+                                        // face centre, cell centre)
         boundarySkewnessAsInternal true; // the guard also limits boundary
                                         // faces to maxInternalSkewness (or
                                         // their skewness before), as
                                         // checkMesh does
+        patchMatching       true;       // face -> regions of its patch
+        // patchRegions { defaultFaces (externalWalls top); } // optional
+                                        // patch -> surface regions (default:
+                                        // region named as the patch, or
+                                        // <surface>_<region>; none: whole
+                                        // surface)
+        curveMatching       true;       // feature edge -> its feature line
+        curveSplitAngle     45;         // feature lines split at corners
+                                        // turning more than this [deg]
+        parallelMode        seams;      // seams | gather (see below)
+        seamLayers          3;          // seams: cell layers around the
+                                        // processor boundaries
         // meshQualityControls { ... }  // optional: overrides the checks of
                                         // the guard (default: snappy's
                                         // values, then those of
@@ -128,6 +154,14 @@ class meshOptimizationMotionSolver
 
         //- L-BFGS iterations per outer iteration
         label maxLbfgsIter_;
+
+        //- Outer iterations before the convergence stop may end the run
+        label minIter_;
+
+        //- L-BFGS tolerances: relative decrease, relative gradient
+        //  (<= 0: LBFGS-Lite defaults 1e-6, 1e-5)
+        scalar lbfgsDelta_;
+        scalar lbfgsGEpsilon_;
 
         //- untangling (CONFORMAL) or maxMinQuality (MIN_MAXING_CONFORMAL)
         word optimizationMode_;
@@ -176,9 +210,31 @@ class meshOptimizationMotionSolver
         //  tets), see solve()
         bool qualityGuard_;
 
+        //- The guard also checks the face tets as checkMesh does
+        bool guardFaceTets_;
+
         //- The guard also applies maxInternalSkewness to boundary faces
         //  (as checkMesh)
         bool boundarySkewnessAsInternal_;
+
+        //- Pull boundary faces to the target surface regions of their own
+        //  patch (by name, or patchRegions), not the whole surface
+        bool patchMatching_;
+
+        //- Pull feature edges to their own feature line of the edge mesh
+        bool curveMatching_;
+
+        //- Feature lines of the edge mesh end at points with other than
+        //  two edges and where they turn by more than this angle [deg]
+        scalar curveSplitAngle_;
+
+        //- Parallel: seams (every processor its part, then the cells near
+        //  the processor boundaries on the master) or gather (all on the
+        //  master)
+        word parallelMode_;
+
+        //- seams: cell layers around the processor boundaries smoothed again
+        label seamLayers_;
 
 
     // Private Member Functions

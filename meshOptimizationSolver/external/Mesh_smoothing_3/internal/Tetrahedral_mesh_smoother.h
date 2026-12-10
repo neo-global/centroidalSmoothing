@@ -84,6 +84,12 @@ public:
     
 
     unsigned max_lbfgs_iter = 500;
+    // LOCAL DEVIATION (centroidalSmoothing): no convergence stop before min_iter
+    // outer iterations; L-BFGS relative decrease (delta) and gradient
+    // (g_epsilon) tolerances, <= 0: LBFGS-Lite defaults (1e-6, 1e-5)
+    unsigned min_iter = 0;
+    double lbfgs_delta = -1.;
+    double lbfgs_g_epsilon = -1.;
 
     void set_starting_untangling_epsilon(double eps) { start_untangle_eps = eps; };
 
@@ -1516,6 +1522,8 @@ inline bool Tetrahedral_mesh_smoother<Surface_patch_index, Curve_index>::run_unt
         opt._parameters.min_step = 1e-40;
         opt._parameters.past = 8;
         opt._parameters.mem_size = 8;
+        if (lbfgs_delta > 0) opt._parameters.delta = lbfgs_delta;         // LOCAL DEVIATION
+        if (lbfgs_g_epsilon > 0) opt._parameters.g_epsilon = lbfgs_g_epsilon; // LOCAL DEVIATION
         bool opt_res = opt.lbfgs_optimize(_coords);
         if (!_virtuals.empty()) update_virtuals(_coords);
         if (!fine_time_logging && verbose) std::cout << " done." << std::endl;
@@ -1558,7 +1566,7 @@ inline bool Tetrahedral_mesh_smoother<Surface_patch_index, Curve_index>::run_unt
             break;
         }
 
-        if (prev_res && res && opt_res) {
+        if (prev_res && res && opt_res && iter + 1 >= min_iter) { // LOCAL DEVIATION: min_iter
             if (verbose) std::cout << "Optimization converged and no tangled elements." << std::endl;
             break;
         };
@@ -1643,6 +1651,8 @@ inline bool Tetrahedral_mesh_smoother<Surface_patch_index, Curve_index>::run_qua
         opt._parameters.min_step = 1e-40;
         opt._parameters.past = 8;
         opt._parameters.mem_size = 8;
+        if (lbfgs_delta > 0) opt._parameters.delta = lbfgs_delta;         // LOCAL DEVIATION
+        if (lbfgs_g_epsilon > 0) opt._parameters.g_epsilon = lbfgs_g_epsilon; // LOCAL DEVIATION
         opt.free_coords = free_coords();   // LOCAL DEVIATION (centroidalSmoothing, performance)
         bool opt_res = opt.lbfgs_optimize(_coords);
         if (!_virtuals.empty()) update_virtuals(_coords);
@@ -1667,7 +1677,7 @@ inline bool Tetrahedral_mesh_smoother<Surface_patch_index, Curve_index>::run_qua
             break;
         }
         res = opt_res && ((prev_max_f-_conformal_energy_max)/prev_max_f < _QIS_CONVERGENCE_THRESHOLD);
-        if (res) {
+        if (res && iter + 1 >= min_iter) { // LOCAL DEVIATION: min_iter
             break;
         };
         prev_max_f = _conformal_energy_max;

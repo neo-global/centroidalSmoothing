@@ -19,6 +19,12 @@ License
 // Eigen or the vendored sources.
 #include "Mesh_smoothing_3/Mesh_smoothing_3.h"
 #include "poly_decomposition.h"
+#include <deque>
+#include <set>
+#include <map>
+#include <memory>
+#include <thread>
+#include <chrono>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -37,7 +43,12 @@ License
 #include "OSspecific.H"
 #include "clockTime.H"
 #include "edgeHashes.H"
+#include "processorPolyPatch.H"
+#include "globalIndex.H"
+#include "globalMeshData.H"
+#include "unitConversion.H"
 #include "motionSmoother.H"
+#include "polyMeshTetDecomposition.H"
 #include "primitiveMeshTools.H"
 
 // * * * * * * * * * * * * * * Mesh_smoothing_3 adapter * * * * * * * * * * //
@@ -136,10 +147,12 @@ struct Edge_wrapper
     using Curve_index = unsigned;
 
     std::vector<std::array<std::size_t, 2>> edges;
+    // Per edge: 0 whole edge mesh, c + 1 feature line c
+    std::vector<unsigned> curve;
 
     std::size_t nb_edges() const { return edges.size(); }
     Range edge_range() const { return Range{0, edges.size()}; }
-    unsigned curve_id(std::size_t) const { return 0; }
+    unsigned curve_id(std::size_t e) const { return curve[e]; }
     std::size_t edge_vertex(std::size_t e, unsigned i) const
     {
         return edges[e][i];
@@ -148,6 +161,20 @@ struct Edge_wrapper
 
 using Smoother =
     Mesh_smoothing_3::Mesh_smoother<Mesh_wrapper, Boundary_wrapper, Edge_wrapper>;
+
+// Target (surface region set or feature line) of a point from those of its
+// faces or edges: labelMin none, -1 several (whole surface / edge mesh)
+struct targetCombineOp
+{
+    void operator()(Foam::label& x, const Foam::label y) const
+    {
+        if (y == Foam::labelMin || x == y)
+        {
+            return;
+        }
+        x = (x == Foam::labelMin ? y : -1);
+    }
+};
 
 } // End namespace meshOptimizationAdapter
 
@@ -210,6 +237,9 @@ void Foam::meshOptimizationMotionSolver::readCoeffs()
 
     maxIter_ = dict.getOrDefault<label>("maxIter", 100);
     maxLbfgsIter_ = dict.getOrDefault<label>("maxLbfgsIter", 500);
+    minIter_ = dict.getOrDefault<label>("minIter", 0);
+    lbfgsDelta_ = dict.getOrDefault<scalar>("lbfgsDelta", -1);
+    lbfgsGEpsilon_ = dict.getOrDefault<scalar>("lbfgsGEpsilon", -1);
 
     optimizationMode_ =
         dict.getOrDefault<word>("optimizationMode", "untangling");
@@ -288,12 +318,28 @@ void Foam::meshOptimizationMotionSolver::readCoeffs()
     nThreads_ = dict.getOrDefault<label>("nThreads", 0);
     verbose_ = dict.getOrDefault<bool>("verbose", false);
     qualityGuard_ = dict.getOrDefault<bool>("qualityGuard", true);
+    guardFaceTets_ = dict.getOrDefault<bool>("guardFaceTets", true);
     boundarySkewnessAsInternal_ =
         dict.getOrDefault<bool>("boundarySkewnessAsInternal", true);
+    patchMatching_ = dict.getOrDefault<bool>("patchMatching", true);
+    curveMatching_ = dict.getOrDefault<bool>("curveMatching", true);
+    curveSplitAngle_ = dict.getOrDefault<scalar>("curveSplitAngle", 45);
+    parallelMode_ = dict.getOrDefault<word>("parallelMode", "seams");
+    if (parallelMode_ != "seams" && parallelMode_ != "gather")
+    {
+        FatalIOErrorInFunction(dict)
+            << "parallelMode " << parallelMode_
+            << " unknown; valid: seams gather"
+            << exit(FatalIOError);
+    }
+    seamLayers_ = dict.getOrDefault<label>("seamLayers", 3);
 
     Info<< typeName << " coefficients:" << nl
         << "    maxIter = " << maxIter_ << nl
         << "    maxLbfgsIter = " << maxLbfgsIter_ << nl
+        << "    minIter = " << minIter_ << nl
+        << "    lbfgsDelta = " << lbfgsDelta_ << nl
+        << "    lbfgsGEpsilon = " << lbfgsGEpsilon_ << nl
         << "    optimizationMode = " << optimizationMode_ << nl
         << "    cellDecomposition = " << cellDecomposition_ << nl
         << "    polyReference = " << polyReference_ << nl
@@ -308,8 +354,14 @@ void Foam::meshOptimizationMotionSolver::readCoeffs()
         << "    featureTolerance = " << featureTolerance_ << nl
         << "    nThreads = " << nThreads_ << nl
         << "    qualityGuard = " << qualityGuard_ << nl
+        << "    guardFaceTets = " << guardFaceTets_ << nl
         << "    boundarySkewnessAsInternal = " << boundarySkewnessAsInternal_
         << nl
+        << "    patchMatching = " << patchMatching_ << nl
+        << "    curveMatching = " << curveMatching_ << nl
+        << "    curveSplitAngle = " << curveSplitAngle_ << nl
+        << "    parallelMode = " << parallelMode_ << nl
+        << "    seamLayers = " << seamLayers_ << nl
 
         << "    verbose = " << verbose_ << endl;
 }
@@ -413,20 +465,27 @@ void Foam::meshOptimizationMotionSolver::solve()
         return;
     }
 
-    #ifdef _OPENMP
+    // OpenMP threads of a pass: nThreads, or by default all cores (serial,
+    // or the problem gathered on the master: the other ranks sleep) or the
+    // cores shared by the ranks (each rank smoothing its own part)
+    auto setThreads = [&](const bool perRank)
     {
-        label nThreads = nThreads_;
-        if (nThreads <= 0 && Pstream::parRun())
+        #ifdef _OPENMP
+        label n = nThreads_;
+        if (n <= 0)
         {
-            nThreads = 1;
+            n =
+            (
+                perRank
+              ? max(label(1), label(omp_get_num_procs())/Pstream::nProcs())
+              : label(omp_get_num_procs())
+            );
         }
-        if (nThreads > 0)
-        {
-            omp_set_num_threads(nThreads);
-        }
-        Info<< "    OpenMP threads: " << omp_get_max_threads() << endl;
-    }
-    #endif
+        omp_set_num_threads(n);
+        Info<< "    OpenMP threads: " << n << (perRank ? " per rank" : "")
+            << endl;
+        #endif
+    };
 
     // Shortest edge at each point
     scalarField pointMinEdge(nPoints, GREAT);
@@ -465,6 +524,13 @@ void Foam::meshOptimizationMotionSolver::solve()
         forAll(patches, patchi)
         {
             const polyPatch& pp = patches[patchi];
+            if (isA<processorPolyPatch>(pp))
+            {
+                // Points shared by processors are smoothed: the problem is
+                // solved on the master with them merged. Their kind comes
+                // from the other patches on any processor (synced below).
+                continue;
+            }
             const bool smooth =
                 !pp.coupled()
              && !isA<emptyPolyPatch>(pp)
@@ -474,6 +540,8 @@ void Foam::meshOptimizationMotionSolver::solve()
                 (smooth ? onSmoothing : onOther)[pointi] = true;
             }
         }
+        syncTools::syncPointList(mesh, onSmoothing, orEqOp<bool>(), false);
+        syncTools::syncPointList(mesh, onOther, orEqOp<bool>(), false);
         forAll(kind, pointi)
         {
             if (onOther[pointi])
@@ -562,6 +630,212 @@ void Foam::meshOptimizationMotionSolver::solve()
         }
     }
 
+    // ---- Patch matching and curve ids (as geogram_smooth_patch_matched of
+    // fprotais/Mesh_optimization): a boundary face is pulled to the target
+    // surface regions of its own patch, a feature edge to its own feature
+    // line; -1: the whole surface / edge mesh
+
+    labelList patchTarget(patches.size(), -1);
+    std::vector<std::unique_ptr<triSurface>> targetSurfs;
+    std::vector<std::unique_ptr<triSurfaceSearch>> targetSearch;
+    if (doBoundary && patchMatching_)
+    {
+        const triSurface& surf = surfPtr();
+        const auto& regions = surf.patches();
+        const dictionary* mapDict = coeffDict().findDict("patchRegions");
+        HashTable<label, word> setIndex;
+        for (const label patchi : smoothingPatches.sortedToc())
+        {
+            const polyPatch& pp = patches[patchi];
+            if (pp.coupled() || isA<emptyPolyPatch>(pp))
+            {
+                continue;
+            }
+            boolList inSet(regions.size(), false);
+            if (mapDict && mapDict->found(pp.name()))
+            {
+                const wordRes names(mapDict->get<wordRes>(pp.name()));
+                forAll(regions, r)
+                {
+                    inSet[r] = names.match(regions[r].name());
+                }
+            }
+            else
+            {
+                forAll(regions, r)
+                {
+                    const word& rn = regions[r].name();
+                    inSet[r] =
+                        rn == pp.name() || pp.name().ends_with("_" + rn);
+                }
+            }
+            word key;
+            forAll(inSet, r)
+            {
+                if (inSet[r])
+                {
+                    key += (key.empty() ? "" : " ") + regions[r].name();
+                }
+            }
+            if (key.empty())
+            {
+                Info<< "    patch " << pp.name() << ": no surface region"
+                    << " of that name, whole surface" << endl;
+                continue;
+            }
+            if (!setIndex.found(key))
+            {
+                boolList include(surf.size(), false);
+                forAll(surf, facei)
+                {
+                    include[facei] = inSet[surf[facei].region()];
+                }
+                targetSurfs.emplace_back
+                (
+                    new triSurface(surf.subsetMesh(include))
+                );
+                targetSearch.emplace_back
+                (
+                    new triSurfaceSearch(*targetSurfs.back())
+                );
+                targetSearch.back()->tree();
+                targetSurfs.back()->faceNormals();
+                setIndex.insert(key, label(targetSurfs.size()) - 1);
+            }
+            patchTarget[patchi] = setIndex[key];
+            Info<< "    patch " << pp.name() << ": surface regions (" << key
+                << "), " << targetSurfs[patchTarget[patchi]]->size()
+                << " triangles" << endl;
+        }
+    }
+
+    // Surface target of each boundary point (labelMin: none)
+    labelList pointTarget(nPoints, labelMin);
+    for (const label patchi : smoothingPatches)
+    {
+        const polyPatch& pp = patches[patchi];
+        if (pp.coupled() || isA<emptyPolyPatch>(pp))
+        {
+            continue;
+        }
+        for (const label pointi : pp.meshPoints())
+        {
+            targetCombineOp()(pointTarget[pointi], patchTarget[patchi]);
+        }
+    }
+    syncTools::syncPointList(mesh, pointTarget, targetCombineOp(), labelMin);
+
+    auto surfaceTree = [&](const label t) -> const indexedOctree<treeDataTriSurface>&
+    {
+        return (t >= 0 ? targetSearch[t]->tree() : surfSearchPtr().tree());
+    };
+
+    // Feature lines of the edge mesh
+    labelList edgeCurve;
+    std::vector<std::unique_ptr<indexedOctree<treeDataEdge>>> curveTrees;
+    if (doBoundary && edgesPtr && curveMatching_)
+    {
+        const edgeMesh& em = edgesPtr();
+        const edgeList& es = em.edges();
+        const pointField& ep = em.points();
+        const labelListList& pe = em.pointEdges();
+        const scalar cosSplit = Foam::cos(degToRad(curveSplitAngle_));
+
+        // A line goes on through a point with two edges turning by less
+        // than curveSplitAngle
+        auto goesOn = [&](const label pointi)
+        {
+            if (pe[pointi].size() != 2)
+            {
+                return false;
+            }
+            const vector t0 =
+                ep[es[pe[pointi][0]].otherVertex(pointi)] - ep[pointi];
+            const vector t1 =
+                ep[es[pe[pointi][1]].otherVertex(pointi)] - ep[pointi];
+            const scalar m = mag(t0)*mag(t1);
+            return m > VSMALL && -(t0 & t1)/m >= cosSplit;
+        };
+
+        edgeCurve.setSize(es.size(), -1);
+        label nCurves = 0;
+        forAll(es, edge0)
+        {
+            if (edgeCurve[edge0] >= 0)
+            {
+                continue;
+            }
+            DynamicList<label> stack(1, edge0);
+            edgeCurve[edge0] = nCurves;
+            while (stack.size())
+            {
+                const label edgei = stack.back();
+                stack.pop_back();
+                for (const label pointi : {es[edgei].first(), es[edgei].second()})
+                {
+                    if (!goesOn(pointi))
+                    {
+                        continue;
+                    }
+                    for (const label edge2 : pe[pointi])
+                    {
+                        if (edgeCurve[edge2] < 0)
+                        {
+                            edgeCurve[edge2] = nCurves;
+                            stack.append(edge2);
+                        }
+                    }
+                }
+            }
+            ++nCurves;
+        }
+
+        const labelListList curveEdges(invertOneToMany(nCurves, edgeCurve));
+        // (a straight line has a flat box: grown by a fraction of the whole)
+        const scalar bbGrow = 1e-6*mag(treeBoundBox(ep).span());
+        forAll(curveEdges, c)
+        {
+            DynamicList<point> cp;
+            for (const label edgei : curveEdges[c])
+            {
+                cp.append(ep[es[edgei].first()]);
+                cp.append(ep[es[edgei].second()]);
+            }
+            treeBoundBox bb(cp);
+            bb.inflate(1e-4);
+            bb.grow(bbGrow);
+            curveTrees.emplace_back
+            (
+                new indexedOctree<treeDataEdge>
+                (
+                    treeDataEdge(false, es, ep, curveEdges[c]),
+                    bb,
+                    8,
+                    10,
+                    3.0
+                )
+            );
+        }
+        Info<< "    feature lines: " << nCurves << " (split at corners"
+            << " turning more than " << curveSplitAngle_ << " deg)" << endl;
+    }
+
+    // Nearest point on feature line c (-1 or none: on the whole edge mesh)
+    auto edgeNearest = [&](const point& p, const label c) -> pointIndexHit
+    {
+        if (c >= 0 && c < label(curveTrees.size()))
+        {
+            const indexedOctree<treeDataEdge>& tree = *curveTrees[c];
+            pointIndexHit hit = tree.findNearest(p, GREAT);
+            if (hit.hit())
+            {
+                hit.setIndex(tree.shapes().objectIndex(hit.index()));
+            }
+            return hit;
+        }
+        return edgeTreePtr().findNearest(p, GREAT);
+    };
+
     // Distance of a point to the edge mesh and to its nearest corner
     auto edgeMeshDist = [&](const point& pt, scalar& cornerDist)
     {
@@ -639,7 +913,8 @@ void Foam::meshOptimizationMotionSolver::solve()
                 // pulled onto the surface)
                 const scalar tol = featureTolerance_*pointMinEdge[pointi];
                 const pointIndexHit hit =
-                    surfSearchPtr().tree().findNearest(start[pointi], GREAT);
+                    surfaceTree(pointTarget[pointi])
+                   .findNearest(start[pointi], GREAT);
                 if (!hit.hit() || mag(hit.point() - start[pointi]) > tol)
                 {
                     kind[pointi] = FROZEN;
@@ -667,401 +942,923 @@ void Foam::meshOptimizationMotionSolver::solve()
             << returnReduce(nOffSurface, sumOp<label>()) << endl;
     }
 
-    // Coupled points: the most constrained kind wins (FROZEN < FREE <
-    // SURFACE < FEATURE only matters for FROZEN: processor points are
-    // frozen anyway)
+    // Coupled points: every copy is classified from the same synced data
+    // (patch membership, snappyFeatureConstraint, coordinates), so the
+    // kinds agree; a FROZEN copy would win
     syncTools::syncPointList(mesh, kind, minEqOp<label>(), label(FREE));
 
 
-    // ---- Elements
+    // Feature line of each feature point (labelMin: none, -1: several), from
+    // the first pass
+    labelList featurePointCurve(nPoints, labelMin);
 
-    std::vector<Vec> X(nPoints);
-    std::vector<poly_decomposition::P3> P(nPoints);
-    forAll(start, pointi)
+    // ---- One smoothing pass from the positions start with the point kinds
+    // kind (shadowing the solver's): gather: the problem of all processors
+    // solved on the master; otherwise each processor its own part (the
+    // caller freezes the processor points). Returns the new point positions.
+    auto smoothPass = [&]
+    (
+        const pointField& start,
+        const labelList& kind,
+        const bool gather,
+        const bool setPointCurve
+    ) -> pointField
     {
-        const point& p = start[pointi];
-        X[pointi] = Vec(p.x(), p.y(), p.z());
-        P[pointi] = {p.x(), p.y(), p.z()};
-    }
+        // ---- Elements
 
-    poly_decomposition::Options popt;
-    popt.regular = (polyReference_ == "regular");
-    popt.normalHeight = (polyHeight_ == "normal");
-    popt.apothemHeight = (polyHeight_ == "apothem");
-
-    Mesh_smoothing_3::Shapes::VTK_TETRAHEDRON<Vec> tetRef;
-    Mesh_smoothing_3::Shapes::VTK_HEXAHEDRON<Vec> hexRef;
-    Mesh_smoothing_3::Shapes::VTK_PYRAMID<Vec> pyrRef;
-    Mesh_smoothing_3::Shapes::VTK_WEDGE<Vec> wedgeRef;
-
-    const cellModel& hex = cellModel::ref(cellModel::HEX);
-    const cellModel& prism = cellModel::ref(cellModel::PRISM);
-    const cellModel& pyr = cellModel::ref(cellModel::PYR);
-    const cellModel& tet = cellModel::ref(cellModel::TET);
-
-    const bool mixed = (cellDecomposition_ == "mixed");
-    const cellShapeList& shapes = mesh.cellShapes();
-    const labelListList& cellPoints = mesh.cellPoints();
-    const cellList& cells = mesh.cells();
-    const faceList& faces = mesh.faces();
-    const labelList& owner = mesh.faceOwner();
-
-    Elements elems;
-    elems.nodes.resize(mesh.nCells());
-    elems.shape.assign(mesh.nCells(), nullptr);
-    std::vector<Poly_shape> polys(mesh.nCells());
-    // (virtual vertex, weights)
-    std::vector<std::pair<std::size_t, poly_decomposition::Weights>> virtuals;
-    // Virtual vertex of each face centre (-1: none yet)
-    labelList faceVirtual(mesh.nFaces(), -1);
-
-    // Standard element of a cell: its reference shape, nullptr if none
-    auto standardShape = [&](const cellModel& m) -> Shape*
-    {
-        if (&m == &hex) return &hexRef;
-        if (&m == &prism) return &wedgeRef;
-        if (&m == &pyr) return &pyrRef;
-        if (&m == &tet) return &tetRef;
-        return nullptr;
-    };
-
-    // Orientation vote per standard element type: sign of the corner
-    // tetrahedra of the (non inverted) reference decomposition
-    label voteHex = 0, votePrism = 0, votePyr = 0, voteTet = 0;
-
-    label nStandard = 0, nPoly = 0, nSkipped = 0;
-    label nSubTets = 0, nNonPositive = 0, nPolyNonPositive = 0;
-
-    forAll(cells, celli)
-    {
-        bool anyFree = false;
-        for (const label pointi : cellPoints[celli])
+        std::vector<Vec> X(nPoints);
+        std::vector<poly_decomposition::P3> P(nPoints);
+        forAll(start, pointi)
         {
-            if (kind[pointi] != FROZEN)
+            const point& p = start[pointi];
+            X[pointi] = Vec(p.x(), p.y(), p.z());
+            P[pointi] = {p.x(), p.y(), p.z()};
+        }
+
+        poly_decomposition::Options popt;
+        popt.regular = (polyReference_ == "regular");
+        popt.normalHeight = (polyHeight_ == "normal");
+        popt.apothemHeight = (polyHeight_ == "apothem");
+
+        Mesh_smoothing_3::Shapes::VTK_TETRAHEDRON<Vec> tetRef;
+        Mesh_smoothing_3::Shapes::VTK_HEXAHEDRON<Vec> hexRef;
+        Mesh_smoothing_3::Shapes::VTK_PYRAMID<Vec> pyrRef;
+        Mesh_smoothing_3::Shapes::VTK_WEDGE<Vec> wedgeRef;
+
+        const cellModel& hex = cellModel::ref(cellModel::HEX);
+        const cellModel& prism = cellModel::ref(cellModel::PRISM);
+        const cellModel& pyr = cellModel::ref(cellModel::PYR);
+        const cellModel& tet = cellModel::ref(cellModel::TET);
+
+        const bool mixed = (cellDecomposition_ == "mixed");
+        const cellShapeList& shapes = mesh.cellShapes();
+        const labelListList& cellPoints = mesh.cellPoints();
+        const cellList& cells = mesh.cells();
+        const faceList& faces = mesh.faces();
+        const labelList& owner = mesh.faceOwner();
+
+        Elements elems;
+        elems.nodes.resize(mesh.nCells());
+        elems.shape.assign(mesh.nCells(), nullptr);
+        std::vector<Poly_shape> polys(mesh.nCells());
+        // (virtual vertex, weights)
+        std::vector<std::pair<std::size_t, poly_decomposition::Weights>> virtuals;
+        // Virtual vertex of each face centre (-1: none yet)
+        labelList faceVirtual(mesh.nFaces(), -1);
+
+        // Standard element of a cell: its reference shape, nullptr if none
+        auto standardShape = [&](const cellModel& m) -> Shape*
+        {
+            if (&m == &hex) return &hexRef;
+            if (&m == &prism) return &wedgeRef;
+            if (&m == &pyr) return &pyrRef;
+            if (&m == &tet) return &tetRef;
+            return nullptr;
+        };
+
+        // Orientation vote per standard element type: sign of the corner
+        // tetrahedra of the (non inverted) reference decomposition
+        label voteHex = 0, votePrism = 0, votePyr = 0, voteTet = 0;
+
+        label nStandard = 0, nPoly = 0, nSkipped = 0;
+        label nSubTets = 0, nNonPositive = 0, nPolyNonPositive = 0;
+
+        forAll(cells, celli)
+        {
+            bool anyFree = false;
+            for (const label pointi : cellPoints[celli])
             {
-                anyFree = true;
-                break;
+                if (kind[pointi] != FROZEN)
+                {
+                    anyFree = true;
+                    break;
+                }
             }
-        }
-        if (!anyFree)
-        {
-            ++nSkipped;
-            continue;
-        }
+            if (!anyFree)
+            {
+                ++nSkipped;
+                continue;
+            }
 
-        const cellShape& cs = shapes[celli];
-        Shape* ref = (mixed ? standardShape(cs.model()) : nullptr);
-        if (ref)
-        {
+            const cellShape& cs = shapes[celli];
+            Shape* ref = (mixed ? standardShape(cs.model()) : nullptr);
+            if (ref)
+            {
+                auto& nodes = elems.nodes[celli];
+                nodes.assign(cs.begin(), cs.end());
+                elems.shape[celli] = ref;
+                ++nStandard;
+
+                scalar vol = 0;
+                for (unsigned t = 0; t < ref->nb_inner_tetrahedra(); ++t)
+                {
+                    const Vec p0 = X[nodes[ref->inner_tetrahedra_local_vert(t, 0)]];
+                    const Vec e1 = X[nodes[ref->inner_tetrahedra_local_vert(t, 1)]] - p0;
+                    const Vec e2 = X[nodes[ref->inner_tetrahedra_local_vert(t, 2)]] - p0;
+                    const Vec e3 = X[nodes[ref->inner_tetrahedra_local_vert(t, 3)]] - p0;
+                    vol += e1.cross(e2).dot(e3);
+                }
+                const label s = (vol > 0 ? 1 : (vol < 0 ? -1 : 0));
+                if (ref == &hexRef) voteHex += s;
+                else if (ref == &wedgeRef) votePrism += s;
+                else if (ref == &pyrRef) votePyr += s;
+                else voteTet += s;
+                continue;
+            }
+
+            // Polyhedron: faces oriented outward (OpenFOAM face normals point out
+            // of the owner)
+            std::vector<std::vector<std::size_t>> cellFaces;
+            cellFaces.reserve(cells[celli].size());
+            for (const label facei : cells[celli])
+            {
+                const face& f = faces[facei];
+                std::vector<std::size_t> fv(f.begin(), f.end());
+                if (owner[facei] != celli)
+                {
+                    std::reverse(fv.begin(), fv.end());
+                }
+                cellFaces.push_back(std::move(fv));
+            }
+
+            const poly_decomposition::Decomposition dec =
+                poly_decomposition::polyhedron(cellFaces, P, popt);
+
+            ++nPoly;
+            nNonPositive += label(dec.nbNonPositive);
+            nPolyNonPositive += (dec.nbNonPositive > 0);
+
+            // Virtual centres appended to the vertices: centres 0..nFaces-1 are
+            // the face centres (in the order of cells[celli]), shared by the
+            // two cells of a face (the weights do not depend on the face
+            // orientation), the last one the cell centre
+            const labelList& cFaces = cells[celli];
+            std::vector<std::size_t> centreVertex(dec.centres.size());
+            for (label k = 0; k < label(dec.centres.size()); ++k)
+            {
+                const label facei = (k < cFaces.size() ? cFaces[k] : -1);
+                if (facei >= 0 && faceVirtual[facei] >= 0)
+                {
+                    centreVertex[k] = std::size_t(faceVirtual[facei]);
+                    continue;
+                }
+                const auto& w = dec.centres[k];
+                Vec p = Vec::Zero();
+                for (const auto& nw : w)
+                {
+                    p += nw.second*X[nw.first];
+                }
+                centreVertex[k] = X.size();
+                if (facei >= 0)
+                {
+                    faceVirtual[facei] = label(X.size());
+                }
+                virtuals.push_back({X.size(), w});
+                X.push_back(p);
+            }
+
             auto& nodes = elems.nodes[celli];
-            nodes.assign(cs.begin(), cs.end());
-            elems.shape[celli] = ref;
-            ++nStandard;
-
-            scalar vol = 0;
-            for (unsigned t = 0; t < ref->nb_inner_tetrahedra(); ++t)
+            Poly_shape& ps = polys[celli];
+            for (const auto& t : dec.simplices)
             {
-                const Vec p0 = X[nodes[ref->inner_tetrahedra_local_vert(t, 0)]];
-                const Vec e1 = X[nodes[ref->inner_tetrahedra_local_vert(t, 1)]] - p0;
-                const Vec e2 = X[nodes[ref->inner_tetrahedra_local_vert(t, 2)]] - p0;
-                const Vec e3 = X[nodes[ref->inner_tetrahedra_local_vert(t, 3)]] - p0;
-                vol += e1.cross(e2).dot(e3);
-            }
-            const label s = (vol > 0 ? 1 : (vol < 0 ? -1 : 0));
-            if (ref == &hexRef) voteHex += s;
-            else if (ref == &wedgeRef) votePrism += s;
-            else if (ref == &pyrRef) votePyr += s;
-            else voteTet += s;
-            continue;
-        }
-
-        // Polyhedron: faces oriented outward (OpenFOAM face normals point out
-        // of the owner)
-        std::vector<std::vector<std::size_t>> cellFaces;
-        cellFaces.reserve(cells[celli].size());
-        for (const label facei : cells[celli])
-        {
-            const face& f = faces[facei];
-            std::vector<std::size_t> fv(f.begin(), f.end());
-            if (owner[facei] != celli)
-            {
-                std::reverse(fv.begin(), fv.end());
-            }
-            cellFaces.push_back(std::move(fv));
-        }
-
-        const poly_decomposition::Decomposition dec =
-            poly_decomposition::polyhedron(cellFaces, P, popt);
-
-        ++nPoly;
-        nNonPositive += label(dec.nbNonPositive);
-        nPolyNonPositive += (dec.nbNonPositive > 0);
-
-        // Virtual centres appended to the vertices: centres 0..nFaces-1 are
-        // the face centres (in the order of cells[celli]), shared by the
-        // two cells of a face (the weights do not depend on the face
-        // orientation), the last one the cell centre
-        const labelList& cFaces = cells[celli];
-        std::vector<std::size_t> centreVertex(dec.centres.size());
-        for (label k = 0; k < label(dec.centres.size()); ++k)
-        {
-            const label facei = (k < cFaces.size() ? cFaces[k] : -1);
-            if (facei >= 0 && faceVirtual[facei] >= 0)
-            {
-                centreVertex[k] = std::size_t(faceVirtual[facei]);
-                continue;
-            }
-            const auto& w = dec.centres[k];
-            Vec p = Vec::Zero();
-            for (const auto& nw : w)
-            {
-                p += nw.second*X[nw.first];
-            }
-            centreVertex[k] = X.size();
-            if (facei >= 0)
-            {
-                faceVirtual[facei] = label(X.size());
-            }
-            virtuals.push_back({X.size(), w});
-            X.push_back(p);
-        }
-
-        auto& nodes = elems.nodes[celli];
-        Poly_shape& ps = polys[celli];
-        for (const auto& t : dec.simplices)
-        {
-            std::array<Vec, 4> r;
-            for (int k = 0; k < 4; ++k)
-            {
-                nodes.push_back
-                (
-                    t.corner[k] >= 0
-                  ? std::size_t(t.corner[k])
-                  : centreVertex[std::size_t(-1 - t.corner[k])]
-                );
-                r[k] = Vec(t.ref[k][0], t.ref[k][1], t.ref[k][2]);
-            }
-            ps.ref.push_back(r);
-        }
-        nSubTets += label(dec.simplices.size());
-        if (!ps.ref.empty())
-        {
-            elems.shape[celli] = &ps;
-        }
-    }
-
-    hexRef.inverse = (voteHex < 0);
-    wedgeRef.inverse = (votePrism < 0);
-    pyrRef.inverse = (votePyr < 0);
-    tetRef.inverse = (voteTet < 0);
-
-    Info<< "    cells: " << returnReduce(nStandard, sumOp<label>())
-        << " standard (orientation votes hex " << voteHex
-        << " prism " << votePrism << " pyr " << votePyr
-        << " tet " << voteTet << "), "
-        << returnReduce(nPoly, sumOp<label>()) << " polyhedral ("
-        << returnReduce(nSubTets, sumOp<label>()) << " sub-tetrahedra, "
-        << returnReduce(label(virtuals.size()), sumOp<label>())
-        << " virtual centres, " << returnReduce(nNonPositive, sumOp<label>())
-        << " non-positive sub-tetrahedra left out in "
-        << returnReduce(nPolyNonPositive, sumOp<label>()) << " cells), "
-        << returnReduce(nSkipped, sumOp<label>())
-        << " without a free point" << endl;
-
-
-    // ---- Boundary faces and feature edges with free points
-
-    Boundary_wrapper bnd;
-    Edge_wrapper crv;
-    if (doBoundary)
-    {
-        for (const label patchi : smoothingPatches)
-        {
-            const polyPatch& pp = patches[patchi];
-            if (pp.coupled() || isA<emptyPolyPatch>(pp))
-            {
-                continue;
-            }
-            forAll(pp, i)
-            {
-                const face& f = pp[i];
-                bool anyMoving = false;
-                for (const label pointi : f)
+                std::array<Vec, 4> r;
+                for (int k = 0; k < 4; ++k)
                 {
-                    anyMoving = anyMoving || kind[pointi] > FREE;
+                    nodes.push_back
+                    (
+                        t.corner[k] >= 0
+                      ? std::size_t(t.corner[k])
+                      : centreVertex[std::size_t(-1 - t.corner[k])]
+                    );
+                    r[k] = Vec(t.ref[k][0], t.ref[k][1], t.ref[k][2]);
                 }
-                if (anyMoving)
-                {
-                    bnd.faces.emplace_back(f.begin(), f.end());
-                    bnd.patch.push_back(unsigned(patchi));
-                }
+                ps.ref.push_back(r);
+            }
+            nSubTets += label(dec.simplices.size());
+            if (!ps.ref.empty())
+            {
+                elems.shape[celli] = &ps;
             }
         }
 
-        if (edgesPtr)
+        reduce(voteHex, sumOp<label>());
+        reduce(votePrism, sumOp<label>());
+        reduce(votePyr, sumOp<label>());
+        reduce(voteTet, sumOp<label>());
+        hexRef.inverse = (voteHex < 0);
+        wedgeRef.inverse = (votePrism < 0);
+        pyrRef.inverse = (votePyr < 0);
+        tetRef.inverse = (voteTet < 0);
+
+        Info<< "    cells: " << returnReduce(nStandard, sumOp<label>())
+            << " standard (orientation votes hex " << voteHex
+            << " prism " << votePrism << " pyr " << votePyr
+            << " tet " << voteTet << "), "
+            << returnReduce(nPoly, sumOp<label>()) << " polyhedral ("
+            << returnReduce(nSubTets, sumOp<label>()) << " sub-tetrahedra, "
+            << returnReduce(label(virtuals.size()), sumOp<label>())
+            << " virtual centres, " << returnReduce(nNonPositive, sumOp<label>())
+            << " non-positive sub-tetrahedra left out in "
+            << returnReduce(nPolyNonPositive, sumOp<label>()) << " cells), "
+            << returnReduce(nSkipped, sumOp<label>())
+            << " without a free point" << endl;
+
+
+        // ---- Boundary faces and feature edges with free points
+
+        Boundary_wrapper bnd;
+        Edge_wrapper crv;
+        // Feature line of each feature point (labelMin: none, -1: several)
+        labelList pointCurve(nPoints, labelMin);
+        if (doBoundary)
         {
-            // Boundary edges, from the patches: mesh.nInternalEdges() is -1
-            // when the mesh edges were built unordered (e.g. by hexRef8)
-            edgeHashSet boundaryEdges;
-            for (const polyPatch& pp : patches)
+            for (const label patchi : smoothingPatches)
             {
+                const polyPatch& pp = patches[patchi];
                 if (pp.coupled() || isA<emptyPolyPatch>(pp))
                 {
                     continue;
                 }
-                const labelList& mp = pp.meshPoints();
-                for (const edge& le : pp.edges())
+                forAll(pp, i)
                 {
-                    boundaryEdges.insert(edge(mp[le[0]], mp[le[1]]));
+                    const face& f = pp[i];
+                    bool anyMoving = false;
+                    for (const label pointi : f)
+                    {
+                        anyMoving = anyMoving || kind[pointi] > FREE;
+                    }
+                    if (anyMoving)
+                    {
+                        bnd.faces.emplace_back(f.begin(), f.end());
+                        bnd.patch.push_back(unsigned(patchi));
+                    }
                 }
             }
-            for (const edge& e : boundaryEdges.sortedToc())
+
+            if (edgesPtr)
             {
-                if
+                // Boundary edges, from the patches: mesh.nInternalEdges() is -1
+                // when the mesh edges were built unordered (e.g. by hexRef8)
+                edgeHashSet boundaryEdges;
+                for (const polyPatch& pp : patches)
+                {
+                    if (pp.coupled() || isA<emptyPolyPatch>(pp))
+                    {
+                        continue;
+                    }
+                    const labelList& mp = pp.meshPoints();
+                    for (const edge& le : pp.edges())
+                    {
+                        boundaryEdges.insert(edge(mp[le[0]], mp[le[1]]));
+                    }
+                }
+                for (const edge& e : boundaryEdges.sortedToc())
+                {
+                    if
+                    (
+                        !onFeatureLine[e[0]] || !onFeatureLine[e[1]]
+                     || (kind[e[0]] != FEATURE && kind[e[1]] != FEATURE)
+                    )
+                    {
+                        continue;
+                    }
+                    // Not a chord between two feature lines
+                    scalar cornerDist;
+                    const scalar d = edgeMeshDist(e.centre(start), cornerDist);
+                    if (d < featureTolerance_*e.mag(start))
+                    {
+                        crv.edges.push_back
+                        (
+                            {std::size_t(e[0]), std::size_t(e[1])}
+                        );
+                        // Its feature line: that of the nearest edge mesh edge
+                        label c = -1;
+                        if (edgeCurve.size())
+                        {
+                            const pointIndexHit hit =
+                                edgeTreePtr().findNearest(e.centre(start), GREAT);
+                            c = (hit.hit() ? edgeCurve[hit.index()] : -1);
+                        }
+                        crv.curve.push_back(unsigned(c + 1));
+                        targetCombineOp()(pointCurve[e[0]], c);
+                        targetCombineOp()(pointCurve[e[1]], c);
+                    }
+                }
+            }
+        }
+
+        syncTools::syncPointList(mesh, pointCurve, targetCombineOp(), labelMin);
+        if (setPointCurve)
+        {
+            featurePointCurve = pointCurve;
+        }
+
+        label nFrozen = 0, nSurface = 0, nFeature = 0;
+        forAll(kind, pointi)
+        {
+            nFrozen += (kind[pointi] == FROZEN);
+            nSurface += (kind[pointi] == SURFACE);
+            nFeature += (kind[pointi] == FEATURE);
+        }
+        Info<< "    points: " << returnReduce(nFrozen, sumOp<label>())
+            << " frozen, " << returnReduce(nSurface, sumOp<label>())
+            << " on the surface, " << returnReduce(nFeature, sumOp<label>())
+            << " on feature edges; "
+            << returnReduce(label(bnd.faces.size()), sumOp<label>())
+            << " boundary faces, "
+            << returnReduce(label(crv.edges.size()), sumOp<label>())
+            << " feature edges" << endl;
+
+
+        // ---- Optimization
+        // Serial: on this mesh. Parallel: the problem of all processors is
+        // gathered on the master, with the points shared by processors merged
+        // (globalMeshData::mergePoints), solved there once with its OpenMP
+        // threads (as in serial: processor boundary points are smoothed too),
+        // and the new point coordinates are broadcast.
+
+        using VirtualList =
+            std::vector<std::pair<std::size_t, poly_decomposition::Weights>>;
+
+        auto runSmoother = [&]
+        (
+            std::vector<Vec>& XS,
+            const Elements& elemsS,
+            const Boundary_wrapper& bndS,
+            const Edge_wrapper& crvS,
+            const std::vector<std::size_t>& frozenS,
+            const VirtualList& virtualsS,
+            unsigned& nLbfgs
+        ) -> bool
+        {
+            Mesh_wrapper meshW(XS, elemsS);
+            Smoother smoother(meshW, bndS, crvS);
+
+            {
+                Smoother::Vertex_descriptor_map<std::array<bool, 3>> locks;
+                for (const std::size_t v : frozenS)
+                {
+                    locks[v] = {true, true, true};
+                }
+                smoother.set_vertices_dim_locks(locks);
+            }
+            for (const auto& vv : virtualsS)
+            {
+                smoother.set_virtual_vertex(vv.first, vv.second);
+            }
+
+            // Queries per boundary face / feature edge: Mesh_smoothing_3 calls
+            // them only for the faces/edges that moved enough since their last
+            // query, from its OpenMP loops (the batch variants query all of
+            // them, serially, at every L-BFGS iteration). Thread safe: the octree
+            // nearest searches only read (trees, face normals and edge mesh
+            // addressing built above).
+            if (!bndS.faces.empty())
+            {
+                Smoother::Boundary_point_query query =
+                    [&](Vec const& c, unsigned patchi, double) -> Smoother::Plane
+                    {
+                        // The regions of the face's patch, or the whole surface
+                        const label t =
+                        (
+                            label(patchi) < patchTarget.size()
+                          ? patchTarget[label(patchi)]
+                          : -1
+                        );
+                        const triSurface& surf =
+                            (t >= 0 ? *targetSurfs[t] : surfPtr());
+                        const pointIndexHit hit = surfaceTree(t)
+                            .findNearest(point(c[0], c[1], c[2]), GREAT);
+                        if (!hit.hit())
+                        {
+                            return {c, Vec(0, 0, 1), 0.};
+                        }
+                        const vector& n = surf.faceNormals()[hit.index()];
+                        return
+                        {
+                            Vec(hit.point().x(), hit.point().y(), hit.point().z()),
+                            Vec(n.x(), n.y(), n.z()),
+                            1.
+                        };
+                    };
+                smoother.set_boundary_query(query);
+                smoother.set_locked_boundary(false);
+            }
+
+            if (!crvS.edges.empty())
+            {
+                const edgeMesh& em = edgesPtr();
+                Smoother::Curve_point_query query =
+                    [&](Vec const& c, unsigned curveId, double) -> Smoother::Curve_tangent
+                    {
+                        // Its feature line (curve id - 1), or the whole edge mesh
+                        const pointIndexHit hit = edgeNearest
+                        (
+                            point(c[0], c[1], c[2]),
+                            label(curveId) - 1
+                        );
+                        if (!hit.hit())
+                        {
+                            return {c, Vec(1, 0, 0), 0.};
+                        }
+                        const vector t =
+                            normalised(em.edges()[hit.index()].vec(em.points()));
+                        return
+                        {
+                            Vec(hit.point().x(), hit.point().y(), hit.point().z()),
+                            Vec(t.x(), t.y(), t.z()),
+                            1.
+                        };
+                    };
+                smoother.set_curves_query(query);
+            }
+
+            smoother.set_boundary_weight(boundaryWeight_);
+            smoother.set_minimum_valid_edge_size
+            (
+                minValidEdgeLength_ > 0 ? minValidEdgeLength_ : 0.1*meshMinEdge
+            );
+            smoother.set_max_number_of_iteration(unsigned(max(maxIter_, label(1))));
+            smoother.set_max_number_of_lbfgs_iteration
+            (
+                unsigned(max(maxLbfgsIter_, label(1)))
+            );
+            smoother.set_min_number_of_iteration(unsigned(max(minIter_, label(0))));
+            smoother.set_lbfgs_tolerances(lbfgsDelta_, lbfgsGEpsilon_);
+            smoother.set_optimization_mode
+            (
+                optimizationMode_ == "maxMinQuality"
+              ? Mesh_smoothing_3::Parameters::MIN_MAXING_CONFORMAL
+              : Mesh_smoothing_3::Parameters::CONFORMAL
+            );
+            smoother.set_verbose(verbose_);
+
+            const bool ok = smoother.run();
+            nLbfgs = smoother.get_total_number_of_lbfgs_iterations();
+            return ok;
+        };
+
+        bool valid = true;
+        unsigned nLbfgs = 0;
+
+        if (!gather)
+        {
+            std::vector<std::size_t> frozen;
+            forAll(kind, pointi)
+            {
+                if (kind[pointi] == FROZEN)
+                {
+                    frozen.push_back(std::size_t(pointi));
+                }
+            }
+            valid = runSmoother(X, elems, bnd, crv, frozen, virtuals, nLbfgs);
+        }
+        else
+        {
+            labelList pointToGlobal;
+            labelList uniquePoints;
+            const label nGlobal =
+                mesh.globalData().mergePoints(pointToGlobal, uniquePoints)
+               ->totalSize();
+
+            // Vertices sent with global numbers: a real point by its global
+            // number, a virtual centre (local index nPoints + k) as -(k + 1)
+            auto encode = [&](const std::size_t v) -> label
+            {
+                return
                 (
-                    !onFeatureLine[e[0]] || !onFeatureLine[e[1]]
-                 || (kind[e[0]] != FEATURE && kind[e[1]] != FEATURE)
-                )
+                    v < std::size_t(nPoints)
+                  ? pointToGlobal[label(v)]
+                  : -label(v - std::size_t(nPoints)) - 1
+                );
+            };
+
+            // This processor's part of the problem
+            labelList vOff(label(virtuals.size()) + 1, Zero);
+            DynamicList<label> vIdx;
+            DynamicList<scalar> vW;
+            forAll(virtuals, k)
+            {
+                for (const auto& nw : virtuals[k].second)
+                {
+                    vIdx.append(pointToGlobal[label(nw.first)]);
+                    vW.append(nw.second);
+                }
+                vOff[k + 1] = vIdx.size();
+            }
+
+            // Cells: 0 polyhedral (sub-tetrahedra with references), 1 hex,
+            // 2 prism, 3 pyramid, 4 tet
+            DynamicList<label> cType;
+            DynamicList<label> cOff(1, label(0));
+            DynamicList<label> cNodes;
+            DynamicList<scalar> cRef;
+            forAll(elems.nodes, celli)
+            {
+                const Shape* s = elems.shape[celli];
+                if (!s)
                 {
                     continue;
                 }
-                // Not a chord between two feature lines
-                scalar cornerDist;
-                const scalar d = edgeMeshDist(e.centre(start), cornerDist);
-                if (d < featureTolerance_*e.mag(start))
+                const label t =
+                (
+                    s == &hexRef ? 1
+                  : s == &wedgeRef ? 2
+                  : s == &pyrRef ? 3
+                  : s == &tetRef ? 4
+                  : 0
+                );
+                cType.append(t);
+                for (const std::size_t v : elems.nodes[celli])
                 {
-                    crv.edges.push_back
+                    cNodes.append(encode(v));
+                }
+                cOff.append(cNodes.size());
+                if (t == 0)
+                {
+                    for (const auto& r : polys[celli].ref)
+                    {
+                        for (const Vec& c : r)
+                        {
+                            cRef.append(c[0]);
+                            cRef.append(c[1]);
+                            cRef.append(c[2]);
+                        }
+                    }
+                }
+            }
+
+            DynamicList<label> fOff(1, label(0));
+            DynamicList<label> fNodes;
+            labelList fPatch(label(bnd.faces.size()));
+            forAll(fPatch, i)
+            {
+                for (const std::size_t v : bnd.faces[i])
+                {
+                    fNodes.append(encode(v));
+                }
+                fOff.append(fNodes.size());
+                fPatch[i] = label(bnd.patch[i]);
+            }
+
+            // Feature edges: (vertex, vertex, curve id)
+            labelList ePairs(3*label(crv.edges.size()));
+            forAll(crv.edges, i)
+            {
+                ePairs[3*i] = encode(crv.edges[i][0]);
+                ePairs[3*i + 1] = encode(crv.edges[i][1]);
+                ePairs[3*i + 2] = label(crv.curve[i]);
+            }
+
+            if (Pstream::master())
+            {
+                std::vector<Vec> XG(std::size_t(nGlobal), Vec::Zero());
+                labelList kindG(nGlobal, labelMax);
+                Elements elemsG;
+                std::deque<Poly_shape> polysG;      // (stable addresses)
+                VirtualList virtualsG;
+                Boundary_wrapper bndG;
+                std::map<std::pair<std::size_t, std::size_t>, unsigned> edgeSet;
+
+                auto append = [&]
+                (
+                    const labelList& p2g,
+                    const pointField& pts,
+                    const labelList& kindL,
+                    const labelList& vOffL,
+                    const labelList& vIdxL,
+                    const scalarList& vWL,
+                    const labelList& cTypeL,
+                    const labelList& cOffL,
+                    const labelList& cNodesL,
+                    const scalarList& cRefL,
+                    const labelList& fOffL,
+                    const labelList& fNodesL,
+                    const labelList& fPatchL,
+                    const labelList& ePairsL
+                )
+                {
+                    forAll(p2g, i)
+                    {
+                        const point& p = pts[i];
+                        XG[std::size_t(p2g[i])] = Vec(p.x(), p.y(), p.z());
+                        kindG[p2g[i]] = min(kindG[p2g[i]], kindL[i]);
+                    }
+
+                    // Virtual centres of this processor: appended
+                    const std::size_t vBase = XG.size();
+                    for (label k = 0; k + 1 < vOffL.size(); ++k)
+                    {
+                        poly_decomposition::Weights w;
+                        Vec p = Vec::Zero();
+                        for (label j = vOffL[k]; j < vOffL[k + 1]; ++j)
+                        {
+                            w.push_back({std::size_t(vIdxL[j]), vWL[j]});
+                            p += vWL[j]*XG[std::size_t(vIdxL[j])];
+                        }
+                        virtualsG.push_back({XG.size(), std::move(w)});
+                        XG.push_back(p);
+                    }
+                    auto decode = [vBase](const label l) -> std::size_t
+                    {
+                        return
+                        (
+                            l >= 0
+                          ? std::size_t(l)
+                          : vBase + std::size_t(-l - 1)
+                        );
+                    };
+
+                    label refi = 0;
+                    forAll(cTypeL, c)
+                    {
+                        std::vector<std::size_t> nodes;
+                        nodes.reserve(std::size_t(cOffL[c + 1] - cOffL[c]));
+                        for (label j = cOffL[c]; j < cOffL[c + 1]; ++j)
+                        {
+                            nodes.push_back(decode(cNodesL[j]));
+                        }
+                        const Shape* s = nullptr;
+                        switch (cTypeL[c])
+                        {
+                            case 1: s = &hexRef; break;
+                            case 2: s = &wedgeRef; break;
+                            case 3: s = &pyrRef; break;
+                            case 4: s = &tetRef; break;
+                            default:
+                            {
+                                Poly_shape& ps = polysG.emplace_back();
+                                ps.ref.resize(nodes.size()/4);
+                                for (auto& r : ps.ref)
+                                {
+                                    for (Vec& v : r)
+                                    {
+                                        v = Vec
+                                        (
+                                            cRefL[refi],
+                                            cRefL[refi + 1],
+                                            cRefL[refi + 2]
+                                        );
+                                        refi += 3;
+                                    }
+                                }
+                                s = &ps;
+                            }
+                        }
+                        elemsG.nodes.push_back(std::move(nodes));
+                        elemsG.shape.push_back(s);
+                    }
+
+                    forAll(fPatchL, i)
+                    {
+                        std::vector<std::size_t> f;
+                        for (label j = fOffL[i]; j < fOffL[i + 1]; ++j)
+                        {
+                            f.push_back(decode(fNodesL[j]));
+                        }
+                        bndG.faces.push_back(std::move(f));
+                        bndG.patch.push_back(unsigned(fPatchL[i]));
+                    }
+
+                    for (label i = 0; i + 2 < ePairsL.size(); i += 3)
+                    {
+                        const std::size_t a = decode(ePairsL[i]);
+                        const std::size_t b = decode(ePairsL[i + 1]);
+                        edgeSet.insert
+                        (
+                            {{std::min(a, b), std::max(a, b)}, unsigned(ePairsL[i + 2])}
+                        );
+                    }
+                };
+
+                append
+                (
+                    pointToGlobal, start, kind, vOff, vIdx, vW, cType, cOff,
+                    cNodes, cRef, fOff, fNodes, fPatch, ePairs
+                );
+                for (const int proci : UPstream::subProcs())
+                {
+                    IPstream is(UPstream::commsTypes::scheduled, proci);
+                    labelList p2gL, kindL, vOffL, vIdxL, cTypeL, cOffL, cNodesL;
+                    labelList fOffL, fNodesL, fPatchL, ePairsL;
+                    pointField pts;
+                    scalarList vWL, cRefL;
+                    is  >> p2gL >> pts >> kindL >> vOffL >> vIdxL >> vWL
+                        >> cTypeL >> cOffL >> cNodesL >> cRefL
+                        >> fOffL >> fNodesL >> fPatchL >> ePairsL;
+                    append
                     (
-                        {std::size_t(e[0]), std::size_t(e[1])}
+                        p2gL, pts, kindL, vOffL, vIdxL, vWL, cTypeL, cOffL,
+                        cNodesL, cRefL, fOffL, fNodesL, fPatchL, ePairsL
                     );
                 }
+
+                Edge_wrapper crvG;
+                crvG.edges.reserve(edgeSet.size());
+                for (const auto& e : edgeSet)
+                {
+                    crvG.edges.push_back({e.first.first, e.first.second});
+                    crvG.curve.push_back(e.second);
+                }
+                std::vector<std::size_t> frozenG;
+                forAll(kindG, g)
+                {
+                    if (kindG[g] == FROZEN)
+                    {
+                        frozenG.push_back(std::size_t(g));
+                    }
+                }
+
+                Info<< "    gathered on the master: " << nGlobal << " points, "
+                    << virtualsG.size() << " virtual centres, "
+                    << elemsG.nodes.size() << " cells, " << bndG.faces.size()
+                    << " boundary faces, " << crvG.edges.size()
+                    << " feature edges, " << frozenG.size() << " frozen, "
+                    << timer.timeIncrement() << " s" << endl;
+
+                valid =
+                    runSmoother(XG, elemsG, bndG, crvG, frozenG, virtualsG, nLbfgs);
+
+                pointField newG(nGlobal);
+                forAll(newG, g)
+                {
+                    const Vec& v = XG[std::size_t(g)];
+                    newG[g] = point(v[0], v[1], v[2]);
+                }
+                // (point to point: the other ranks wait for it sleeping)
+                for (const int proci : UPstream::subProcs())
+                {
+                    OPstream os(UPstream::commsTypes::scheduled, proci);
+                    os  << newG << valid << label(nLbfgs);
+                }
+                forAll(pointToGlobal, pointi)
+                {
+                    const point& p = newG[pointToGlobal[pointi]];
+                    X[pointi] = Vec(p.x(), p.y(), p.z());
+                }
+            }
+            else
+            {
+                {
+                    OPstream os
+                    (
+                        UPstream::commsTypes::scheduled,
+                        UPstream::masterNo()
+                    );
+                    os  << pointToGlobal << start << kind << vOff
+                        << labelList(vIdx) << scalarList(vW)
+                        << labelList(cType) << labelList(cOff)
+                        << labelList(cNodes) << scalarList(cRef)
+                        << labelList(fOff) << labelList(fNodes) << fPatch
+                        << ePairs;
+                }
+                // Wait for the master without holding a core (a blocking
+                // receive polls: the master's threads would share the core)
+                while
+                (
+                    UPstream::probeMessage
+                    (
+                        UPstream::commsTypes::nonBlocking,
+                        UPstream::masterNo()
+                    ).first < 0
+                )
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                pointField newG;
+                label n = 0;
+                {
+                    IPstream is
+                    (
+                        UPstream::commsTypes::scheduled,
+                        UPstream::masterNo()
+                    );
+                    is  >> newG >> valid >> n;
+                }
+                nLbfgs = unsigned(n);
+                forAll(pointToGlobal, pointi)
+                {
+                    const point& p = newG[pointToGlobal[pointi]];
+                    X[pointi] = Vec(p.x(), p.y(), p.z());
+                }
             }
         }
-    }
 
-    label nFrozen = 0, nSurface = 0, nFeature = 0;
-    forAll(kind, pointi)
-    {
-        nFrozen += (kind[pointi] == FROZEN);
-        nSurface += (kind[pointi] == SURFACE);
-        nFeature += (kind[pointi] == FEATURE);
-    }
-    Info<< "    points: " << returnReduce(nFrozen, sumOp<label>())
-        << " frozen, " << returnReduce(nSurface, sumOp<label>())
-        << " on the surface, " << returnReduce(nFeature, sumOp<label>())
-        << " on feature edges; "
-        << returnReduce(label(bnd.faces.size()), sumOp<label>())
-        << " boundary faces, "
-        << returnReduce(label(crv.edges.size()), sumOp<label>())
-        << " feature edges" << endl;
-
-
-    // ---- Optimization
-
-    Mesh_wrapper meshW(X, elems);
-    Smoother smoother(meshW, bnd, crv);
-
-    {
-        Smoother::Vertex_descriptor_map<std::array<bool, 3>> locks;
-        forAll(kind, pointi)
+        if (!gather)
         {
-            if (kind[pointi] == FROZEN)
+            reduce(valid, andOp<bool>());
+        }
+        Info<< "    Mesh_smoothing_3 " << (valid ? "valid" : "NOT valid")
+            << " after " << nLbfgs << " L-BFGS iterations, "
+            << timer.timeIncrement() << " s" << endl;
+        if (!valid)
+        {
+            WarningInFunction
+                << "Mesh_smoothing_3 ended with inverted sub-tetrahedra"
+                << nl << endl;
+        }
+
+        // New positions; frozen points exactly as given (Mesh_smoothing_3
+        // rescales the coordinates internally)
+        pointField moved(start);
+        forAll(moved, pointi)
+        {
+            if (kind[pointi] != FROZEN)
             {
-                locks[std::size_t(pointi)] = {true, true, true};
+                moved[pointi] = point(X[pointi][0], X[pointi][1], X[pointi][2]);
             }
         }
-        smoother.set_vertices_dim_locks(locks);
-    }
-    for (const auto& vv : virtuals)
-    {
-        smoother.set_virtual_vertex(vv.first, vv.second);
-    }
+        return moved;
+    };
 
-    // Queries per boundary face / feature edge: Mesh_smoothing_3 calls them
-    // only for the faces/edges that moved enough since their last query,
-    // from its OpenMP loops (the batch variants query all of them, serially,
-    // at every L-BFGS iteration). Thread safe: the octree nearest searches
-    // only read (trees, face normals and edge mesh addressing built above).
-    if (!bnd.faces.empty())
+    pointField moved;
+    if (!Pstream::parRun())
     {
-        const triSurface& surf = surfPtr();
-        const indexedOctree<treeDataTriSurface>& surfTree =
-            surfSearchPtr().tree();
-        Smoother::Boundary_point_query query =
-            [&surf, &surfTree](Vec const& c, unsigned, double) -> Smoother::Plane
+        setThreads(false);
+        moved = smoothPass(start, kind, false, true);
+    }
+    else if (parallelMode_ == "gather")
+    {
+        setThreads(false);
+        moved = smoothPass(start, kind, true, true);
+    }
+    else
+    {
+        // seams: 1. every processor smooths its own part, its processor
+        // points frozen; 2. the cells within seamLayers layers of the
+        // processor boundaries are smoothed again, gathered on the master
+        boolList onCut(nPoints, false);
+        for (const polyPatch& pp : patches)
+        {
+            if (isA<processorPolyPatch>(pp))
             {
-                const pointIndexHit hit =
-                    surfTree.findNearest(point(c[0], c[1], c[2]), GREAT);
-                if (!hit.hit())
+                for (const label pointi : pp.meshPoints())
                 {
-                    return {c, Vec(0, 0, 1), 0.};
+                    onCut[pointi] = true;
                 }
-                const vector& n = surf.faceNormals()[hit.index()];
-                return
-                {
-                    Vec(hit.point().x(), hit.point().y(), hit.point().z()),
-                    Vec(n.x(), n.y(), n.z()),
-                    1.
-                };
-            };
-        smoother.set_boundary_query(query);
-        smoother.set_locked_boundary(false);
-    }
+            }
+        }
 
-    if (!crv.edges.empty())
-    {
-        const edgeMesh& em = edgesPtr();
-        const indexedOctree<treeDataEdge>& edgeTree = edgeTreePtr();
-        Smoother::Curve_point_query query =
-            [&em, &edgeTree](Vec const& c, unsigned, double) -> Smoother::Curve_tangent
+        labelList kindA(kind);
+        forAll(kindA, pointi)
+        {
+            if (onCut[pointi])
             {
-                const pointIndexHit hit =
-                    edgeTree.findNearest(point(c[0], c[1], c[2]), GREAT);
-                if (!hit.hit())
+                kindA[pointi] = FROZEN;
+            }
+        }
+        Info<< "    pass 1 (parallelMode seams): every processor its own"
+            << " part, processor boundary points frozen" << endl;
+        setThreads(true);
+        const pointField movedA(smoothPass(start, kindA, false, true));
+
+        const labelListList& cellPoints = mesh.cellPoints();
+        boolList inBand(onCut);
+        for (label layer = 0; layer < seamLayers_; ++layer)
+        {
+            boolList next(inBand);
+            forAll(cellPoints, celli)
+            {
+                bool touches = false;
+                for (const label pointi : cellPoints[celli])
                 {
-                    return {c, Vec(1, 0, 0), 0.};
+                    if (inBand[pointi])
+                    {
+                        touches = true;
+                        break;
+                    }
                 }
-                const vector t =
-                    normalised(em.edges()[hit.index()].vec(em.points()));
-                return
+                if (touches)
                 {
-                    Vec(hit.point().x(), hit.point().y(), hit.point().z()),
-                    Vec(t.x(), t.y(), t.z()),
-                    1.
-                };
-            };
-        smoother.set_curves_query(query);
-    }
+                    for (const label pointi : cellPoints[celli])
+                    {
+                        next[pointi] = true;
+                    }
+                }
+            }
+            syncTools::syncPointList(mesh, next, orEqOp<bool>(), false);
+            inBand.transfer(next);
+        }
 
-    smoother.set_boundary_weight(boundaryWeight_);
-    smoother.set_minimum_valid_edge_size
-    (
-        minValidEdgeLength_ > 0 ? minValidEdgeLength_ : 0.1*meshMinEdge
-    );
-    smoother.set_max_number_of_iteration(unsigned(max(maxIter_, label(1))));
-    smoother.set_max_number_of_lbfgs_iteration
-    (
-        unsigned(max(maxLbfgsIter_, label(1)))
-    );
-    smoother.set_optimization_mode
-    (
-        optimizationMode_ == "maxMinQuality"
-      ? Mesh_smoothing_3::Parameters::MIN_MAXING_CONFORMAL
-      : Mesh_smoothing_3::Parameters::CONFORMAL
-    );
-    smoother.set_verbose(verbose_ && Pstream::master());
-
-    const bool valid = smoother.run();
-
-    Info<< "    Mesh_smoothing_3 " << (valid ? "valid" : "NOT valid")
-        << " after " << smoother.get_total_number_of_lbfgs_iterations()
-        << " L-BFGS iterations (master), " << timer.timeIncrement() << " s"
-        << endl;
-    if (!returnReduce(valid, andOp<bool>()))
-    {
-        WarningInFunction
-            << "Mesh_smoothing_3 ended with inverted sub-tetrahedra"
-            << " (on at least one processor)" << nl << endl;
+        labelList kindB(kind);
+        label nBand = 0;
+        forAll(kindB, pointi)
+        {
+            if (!inBand[pointi])
+            {
+                kindB[pointi] = FROZEN;
+            }
+            else if (kind[pointi] != FROZEN)
+            {
+                ++nBand;
+            }
+        }
+        Info<< "    pass 2: " << returnReduce(nBand, sumOp<label>())
+            << " points (counted per processor) within " << seamLayers_
+            << " cell layers of the processor boundaries, gathered on the"
+            << " master" << endl;
+        setThreads(false);
+        moved = smoothPass(movedA, kindB, true, false);
     }
 
 
@@ -1090,15 +1887,20 @@ void Foam::meshOptimizationMotionSolver::solve()
         {
             continue;               // exactly as before (no rescaling noise)
         }
-        point p(X[pointi][0], X[pointi][1], X[pointi][2]);
+        point p(moved[pointi]);
 
         if (projectBoundary_ && kind[pointi] == SURFACE)
         {
-            project(p, surfSearchPtr().tree().findNearest(p, GREAT), pointi);
+            project
+            (
+                p,
+                surfaceTree(pointTarget[pointi]).findNearest(p, GREAT),
+                pointi
+            );
         }
         else if (projectBoundary_ && kind[pointi] == FEATURE)
         {
-            project(p, edgeTreePtr().findNearest(p, GREAT), pointi);
+            project(p, edgeNearest(p, featurePointCurve[pointi]), pointi);
         }
         newPoints[pointi] = p;
     }
@@ -1118,6 +1920,8 @@ void Foam::meshOptimizationMotionSolver::solve()
         const scalar guardStart = timer.elapsedTime();
         const dictionary qualityDict(meshQualityDict());
         const labelListList& pointCells = mesh.pointCells();
+        const labelListList& cellPoints = mesh.cellPoints();
+        const faceList& faces = mesh.faces();
         polyMesh& movingMesh = const_cast<polyMesh&>(mesh);
         // checkMesh applies the internal skewness limit to the boundary
         // faces too (snappy: maxBoundarySkewness, usually 20): a boundary
@@ -1128,6 +1932,58 @@ void Foam::meshOptimizationMotionSolver::solve()
         {
             movingMesh.movePoints(p);
             motionSmoother::checkMesh(false, mesh, qualityDict, wrongFaces);
+            // checkMesh's face tets (edge, face centre, cell centre): snappy
+            // checks the tets from a face base point instead, so a face can
+            // pass snappy and fail checkMesh
+            if (guardFaceTets_)
+            {
+                polyMeshTetDecomposition::checkFaceTets
+                (
+                    mesh,
+                    polyMeshTetDecomposition::minTetQuality,
+                    false,
+                    &wrongFaces
+                );
+                // checkFaceTets leaves out the neighbour tets of coupled faces
+                // (centroidalSmoothing): check them as for an internal face
+                {
+                    const vectorField& cc = mesh.cellCentres();
+                    const vectorField& fc = mesh.faceCentres();
+                    const pointField& pts = mesh.points();
+                    pointField neiCc;
+                    syncTools::swapBoundaryCellPositions(mesh, cc, neiCc);
+                    for (const polyPatch& pp : mesh.boundaryMesh())
+                    {
+                        if (!pp.coupled())
+                        {
+                            continue;
+                        }
+                        forAll(pp, i)
+                        {
+                            const label facei = pp.start() + i;
+                            const face& f = mesh.faces()[facei];
+                            forAll(f, fp)
+                            {
+                                if
+                                (
+                                    tetPointRef
+                                    (
+                                        pts[f[fp]],
+                                        pts[f.nextLabel(fp)],
+                                        fc[facei],
+                                        neiCc[facei - mesh.nInternalFaces()]
+                                    ).quality()
+                                  < polyMeshTetDecomposition::minTetQuality
+                                )
+                                {
+                                    wrongFaces.insert(facei);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (boundarySkewnessAsInternal_)
             {
                 const scalarField skew
