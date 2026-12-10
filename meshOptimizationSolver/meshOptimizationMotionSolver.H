@@ -98,6 +98,19 @@ Usage
         verbose             false;      // log of Mesh_smoothing_3
         qualityGuard        true;       // halve the displacement around
                                         // faces made wrong (see below)
+        concaveReference    input;      // input | regular: reference of
+                                        // the cells concave at the start
+                                        // (a face centre past the plane of
+                                        // another face by more than
+                                        // concaveTolerance, sine): the input
+                                        // shape keeps them concave
+        concaveTolerance    1e-3;
+        hexCornerTets       none;       // none | boundary | all: hex cells
+                                        // also get their 8 corner tets
+                                        // (right-angle reference with the
+                                        // input edge lengths): a reflex
+                                        // corner inverts one (the face-centre
+                                        // sub-tets stay valid)
         guardFaceTets       true;       // the guard also checks the face
                                         // tets as checkMesh does (edge,
                                         // face centre, cell centre)
@@ -212,6 +225,17 @@ class meshOptimizationMotionSolver
 
         //- The guard also checks the face tets as checkMesh does
         bool guardFaceTets_;
+
+        //- Corner tetrahedra added to the polyhedral decomposition of hex
+        //  cells: none, boundary (cells with a boundary face) or all
+        word hexCornerTets_;
+
+        //- Reference of the cells concave at the start (input, regular)
+        word concaveReference_;
+
+        //- Concavity above which a cell is concave (checkMesh: -1e-6, and
+        //  coplanar faces count)
+        scalar concaveTolerance_;
 
         //- The guard also applies maxInternalSkewness to boundary faces
         //  (as checkMesh)

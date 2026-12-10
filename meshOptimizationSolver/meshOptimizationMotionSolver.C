@@ -319,6 +319,27 @@ void Foam::meshOptimizationMotionSolver::readCoeffs()
     verbose_ = dict.getOrDefault<bool>("verbose", false);
     qualityGuard_ = dict.getOrDefault<bool>("qualityGuard", true);
     guardFaceTets_ = dict.getOrDefault<bool>("guardFaceTets", true);
+    hexCornerTets_ = dict.getOrDefault<word>("hexCornerTets", "none");
+    concaveReference_ =
+        dict.getOrDefault<word>("concaveReference", "input");
+    if (concaveReference_ != "input" && concaveReference_ != "regular")
+    {
+        FatalIOErrorInFunction(dict)
+            << "concaveReference " << concaveReference_
+            << " (input or regular)" << exit(FatalIOError);
+    }
+    concaveTolerance_ = dict.getOrDefault<scalar>("concaveTolerance", 1e-3);
+    if
+    (
+        hexCornerTets_ != "none"
+     && hexCornerTets_ != "boundary"
+     && hexCornerTets_ != "all"
+    )
+    {
+        FatalIOErrorInFunction(dict)
+            << "hexCornerTets " << hexCornerTets_
+            << " (none, boundary or all)" << exit(FatalIOError);
+    }
     boundarySkewnessAsInternal_ =
         dict.getOrDefault<bool>("boundarySkewnessAsInternal", true);
     patchMatching_ = dict.getOrDefault<bool>("patchMatching", true);
@@ -355,6 +376,9 @@ void Foam::meshOptimizationMotionSolver::readCoeffs()
         << "    nThreads = " << nThreads_ << nl
         << "    qualityGuard = " << qualityGuard_ << nl
         << "    guardFaceTets = " << guardFaceTets_ << nl
+        << "    hexCornerTets = " << hexCornerTets_ << nl
+        << "    concaveReference = " << concaveReference_
+        << " (concaveTolerance " << concaveTolerance_ << ")" << nl
         << "    boundarySkewnessAsInternal = " << boundarySkewnessAsInternal_
         << nl
         << "    patchMatching = " << patchMatching_ << nl
@@ -979,6 +1003,42 @@ void Foam::meshOptimizationMotionSolver::solve()
         popt.regular = (polyReference_ == "regular");
         popt.normalHeight = (polyHeight_ == "normal");
         popt.apothemHeight = (polyHeight_ == "apothem");
+        // Concave cells (at the start): the input reference keeps them so
+        poly_decomposition::Options poptConcave(popt);
+        poptConcave.regular = (concaveReference_ == "regular");
+        label nConcaveRef = 0;
+        auto isConcave = [&](const label celli)
+        {
+            const cell& c = mesh.cells()[celli];
+            const faceList& fcs = mesh.faces();
+            List<point> fC(c.size());
+            List<vector> fN(c.size());
+            forAll(c, i)
+            {
+                fC[i] = fcs[c[i]].centre(start);
+                fN[i] = vector(normalised(fcs[c[i]].areaNormal(start)));
+                if (mesh.faceOwner()[c[i]] != celli)
+                {
+                    fN[i] = -fN[i];
+                }
+            }
+            forAll(c, i)
+            {
+                forAll(c, j)
+                {
+                    if
+                    (
+                        i != j
+                     && (vector(normalised(fC[j] - fC[i])) & fN[i])
+                      > concaveTolerance_
+                    )
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
 
         Mesh_smoothing_3::Shapes::VTK_TETRAHEDRON<Vec> tetRef;
         Mesh_smoothing_3::Shapes::VTK_HEXAHEDRON<Vec> hexRef;
@@ -1022,6 +1082,7 @@ void Foam::meshOptimizationMotionSolver::solve()
 
         label nStandard = 0, nPoly = 0, nSkipped = 0;
         label nSubTets = 0, nNonPositive = 0, nPolyNonPositive = 0;
+        label nCornerHex = 0;
 
         forAll(cells, celli)
         {
@@ -1082,7 +1143,18 @@ void Foam::meshOptimizationMotionSolver::solve()
             }
 
             const poly_decomposition::Decomposition dec =
-                poly_decomposition::polyhedron(cellFaces, P, popt);
+                poly_decomposition::polyhedron
+                (
+                    cellFaces,
+                    P,
+                    (
+                        poptConcave.regular != popt.regular
+                     && isConcave(celli)
+                     && ++nConcaveRef
+                      ? poptConcave
+                      : popt
+                    )
+                );
 
             ++nPoly;
             nNonPositive += label(dec.nbNonPositive);
@@ -1135,6 +1207,73 @@ void Foam::meshOptimizationMotionSolver::solve()
                 ps.ref.push_back(r);
             }
             nSubTets += label(dec.simplices.size());
+
+            // Corner tetrahedra of a hex (as the standard element): the
+            // face-centre sub-tetrahedra of a cell wrapped around a convex
+            // edge (a corner above 180 deg) stay valid, its corner tet does
+            // not. Reference: right angles, the input edge lengths
+            if
+            (
+                hexCornerTets_ != "none"
+             && &cs.model() == &hex
+             && (
+                    hexCornerTets_ == "all"
+                 || [&]()
+                    {
+                        for (const label facei : cFaces)
+                        {
+                            if (!mesh.isInternalFace(facei))
+                            {
+                                const polyPatch& pp =
+                                    patches[patches.whichPatch(facei)];
+                                if (!pp.coupled()) return true;
+                            }
+                        }
+                        return false;
+                    }()
+                )
+            )
+            {
+                // (corner, its x, y and z neighbours) in the hex model
+                static const int corner[8][4] =
+                {
+                    {0,1,3,4}, {1,2,0,5}, {2,3,1,6}, {3,0,2,7},
+                    {4,7,5,0}, {5,4,6,1}, {6,5,7,2}, {7,6,4,3}
+                };
+                // Orientation of the cell shape's node order
+                scalar vol = 0;
+                for (const auto& c : corner)
+                {
+                    const Vec p0 = X[cs[c[0]]];
+                    vol +=
+                        (X[cs[c[1]]] - p0).cross(X[cs[c[2]]] - p0)
+                       .dot(X[cs[c[3]]] - p0);
+                }
+                for (const auto& c : corner)
+                {
+                    int n[4] = {c[0], c[1], c[2], c[3]};
+                    if (vol < 0)
+                    {
+                        std::swap(n[1], n[2]);
+                    }
+                    std::array<Vec, 4> r;
+                    r[0] = Vec::Zero();
+                    for (int k = 1; k < 4; ++k)
+                    {
+                        Vec e = Vec::Zero();
+                        e[k - 1] = (X[cs[n[k]]] - X[cs[n[0]]]).norm();
+                        r[k] = e;
+                    }
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        nodes.push_back(std::size_t(cs[n[k]]));
+                    }
+                    ps.ref.push_back(r);
+                }
+                nSubTets += 8;
+                ++nCornerHex;
+            }
+
             if (!ps.ref.empty())
             {
                 elems.shape[celli] = &ps;
@@ -1161,7 +1300,12 @@ void Foam::meshOptimizationMotionSolver::solve()
             << " non-positive sub-tetrahedra left out in "
             << returnReduce(nPolyNonPositive, sumOp<label>()) << " cells), "
             << returnReduce(nSkipped, sumOp<label>())
-            << " without a free point" << endl;
+            << " without a free point, "
+            << returnReduce(nCornerHex, sumOp<label>())
+            << " hex cells with corner tetrahedra, "
+            << returnReduce(nConcaveRef, sumOp<label>())
+            << " concave cells with the " << concaveReference_
+            << " reference" << endl;
 
 
         // ---- Boundary faces and feature edges with free points

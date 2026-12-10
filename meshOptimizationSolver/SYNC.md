@@ -108,3 +108,11 @@ each sub-tetrahedron puts the cell centre on the face normal (non-orthogonality 
 snappy's quality checks use tets from a face base point; checkMesh uses (edge, face centre, cell centre). The guard
 also runs `polyMeshTetDecomposition::checkFaceTets` and checks the neighbour tets of processor faces, which that
 function leaves out (in parallel a processor face passes and fails once reconstructed).
+
+## Experimental: hexCornerTets, concaveReference (both off by default)
+
+- `hexCornerTets none|boundary|all`: hex cells also get their 8 corner tets (right-angle reference, input edge
+  lengths). Reactor: fin-edge concave cells unchanged, concave 3275 -> 3438, nonOrth avg 4.87 -> 6.51, 7x slower.
+- `concaveReference input|regular` (`concaveTolerance` 1e-3): cells concave at the start get the regular reference.
+  Reactor: concave 3275 -> 3174 (interior 413 -> 324), max skewness 3.74 -> 3.93; fin-edge cells unchanged (also
+  without the guard): their shape comes from snap's assignment of points to the convex fin edges.
