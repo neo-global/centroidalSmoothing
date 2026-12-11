@@ -136,8 +136,8 @@ addLayersControls
 meshQualityControls
 {
     maxNonOrtho     65;
-    maxBoundarySkewness 20;
-    maxInternalSkewness 4;
+    maxBoundarySkewness 3;
+    maxInternalSkewness 3;
     maxConcave      80;
     minVol          1e-13;
     minTetQuality   1e-15;
