@@ -2164,7 +2164,10 @@ void Foam::meshOptimizationMotionSolver::solve()
         scalarField scale(nPoints, 1.0);
         // Stops when the count has not gone down for 5 rounds: the faces
         // left are for snappy's scaleMesh (whose scaling is smoothed)
+        // The result is the round with the fewest new faces in error (on an
+        // invalid input, e.g. a cut-cell mesh, halving can make it worse)
         label nIter = 0, nBad = 0, nBest = labelMax, bestIter = 0;
+        scalarField bestScale(scale);
         for (; nIter < 30; ++nIter)
         {
             labelHashSet wrongNow;
@@ -2187,6 +2190,7 @@ void Foam::meshOptimizationMotionSolver::solve()
             {
                 nBest = nBad;
                 bestIter = nIter;
+                bestScale = scale;
             }
             if (nBad == 0 || nIter - bestIter >= 5)
             {
@@ -2221,15 +2225,16 @@ void Foam::meshOptimizationMotionSolver::solve()
             }
         }
         label nReduced = 0;
-        forAll(scale, pointi)
+        forAll(bestScale, pointi)
         {
-            nReduced += (scale[pointi] < 1);
-            newPoints[pointi] = start[pointi] + scale[pointi]*delta[pointi];
+            nReduced += (bestScale[pointi] < 1);
+            newPoints[pointi] = start[pointi] + bestScale[pointi]*delta[pointi];
         }
         movingMesh.movePoints(newPoints);
-        Info<< "    quality guard: displacement reduced at "
+        Info<< "    quality guard: best round " << bestIter
+            << ", displacement reduced at "
             << returnReduce(nReduced, sumOp<label>()) << " points, "
-            << nBad << " new faces in error left, "
+            << nBest << " new faces in error left, "
             << timer.elapsedTime() - guardStart << " s" << endl;
     }
 
